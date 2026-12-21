@@ -46,6 +46,11 @@ export interface SimpleConsumerOptions extends ConsumerOptions {
   awaitDuration?: number;
   /**
    * max retry attempts for temporary errors (e.g., internal server error), default is 3
+   * Includes the initial request and must be a positive safe integer; 1 disables retries.
+   * Unlike Java's single receive attempt, Node retains its existing retry configuration.
+   * Once routing is ready, the maximum RPC wait and backoff budget is
+   * maxRetryAttempts * (requestTimeout + awaitDuration) + (maxRetryAttempts - 1) * 1000ms,
+   * excluding route queries, message decoding, hooks, and event-loop scheduling.
    */
   maxRetryAttempts?: number;
 }
@@ -59,6 +64,16 @@ export class SimpleConsumer extends Consumer {
   #topicIndex = RANDOM_INDEX;
 
   constructor(options: SimpleConsumerOptions) {
+    if (options.awaitDuration !== undefined && (!Number.isFinite(options.awaitDuration) || options.awaitDuration <= 0)) {
+      throw new TypeError('awaitDuration should be positive');
+    }
+    if (!(options.subscriptions instanceof Map) || options.subscriptions.size === 0) {
+      throw new TypeError('subscriptions must be a non-empty Map');
+    }
+    if (options.maxRetryAttempts !== undefined &&
+      (!Number.isSafeInteger(options.maxRetryAttempts) || options.maxRetryAttempts <= 0)) {
+      throw new TypeError('maxRetryAttempts must be a positive safe integer');
+    }
     options.topics = Array.from(options.subscriptions.keys());
     super(options);
     for (const [ topic, filter ] of options.subscriptions.entries()) {
@@ -92,12 +107,12 @@ export class SimpleConsumer extends Consumer {
   protected wrapHeartbeatRequest() {
     return new HeartbeatRequest()
       .setClientType(this.getClientType())
-      .setGroup(createResource(this.consumerGroup));
+      .setGroup(createResource(this.consumerGroup, this.namespace));
   }
 
   protected wrapNotifyClientTerminationRequest() {
     return new NotifyClientTerminationRequest()
-      .setGroup(createResource(this.consumerGroup));
+      .setGroup(createResource(this.consumerGroup, this.namespace));
   }
 
   protected onTopicRouteDataUpdate(topic: string, topicRouteData: TopicRouteData) {
@@ -134,6 +149,9 @@ export class SimpleConsumer extends Consumer {
   }
 
   async receive(maxMessageNum = 10, invisibleDuration = 15000) {
+    if (!this.isRunning()) {
+      throw new Error('Simple consumer is not running, please call startup() first or check shutdown state');
+    }
     if (maxMessageNum <= 0) {
       throw new Error(`maxMessageNum must be greater than 0, but got ${maxMessageNum}`);
     }
@@ -149,41 +167,39 @@ export class SimpleConsumer extends Consumer {
     const request = this.wrapReceiveMessageRequest(maxMessageNum, mq, filterExpression,
       invisibleDuration, this.#awaitDuration);
 
-    // Retry logic for temporary errors
-    let lastError: Error | undefined;
-    for (let attempt = 1; attempt <= this.#maxRetryAttempts; attempt++) {
+    for (let attempt = 1; ; attempt++) {
       try {
         return await this.receiveMessage(request, mq, this.#awaitDuration);
       } catch (err) {
-        lastError = err as Error;
-
-        // Only retry on internal server errors (temporary errors)
-        if (err instanceof InternalErrorException) {
-          if (attempt < this.#maxRetryAttempts) {
-            this.logger.warn('Received temporary error from server, will retry after %dms, attempt=%d/%d, topic=%s, clientId=%s, error=%s',
-              RETRY_DELAY_MS, attempt, this.#maxRetryAttempts, topic, this.clientId, err.message);
-            await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
-            continue;
-          }
+        if (!(err instanceof InternalErrorException) || attempt >= this.#maxRetryAttempts) {
+          throw err;
         }
-
-        // For non-retryable errors or max attempts reached, throw immediately
-        throw err;
+        this.logger.warn('Received temporary error from server, will retry after %dms, attempt=%d/%d, topic=%s, clientId=%s, error=%s',
+          RETRY_DELAY_MS, attempt, this.#maxRetryAttempts, topic, this.clientId, err.message);
+        await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
       }
     }
-
-    // This should never be reached, but just in case
-    throw lastError;
   }
 
   async ack(message: MessageView) {
+    if (!this.isRunning()) {
+      throw new Error('Simple consumer is not running, cannot ack message');
+    }
     await this.ackMessage(message);
   }
 
   async changeInvisibleDuration(message: MessageView, invisibleDuration: number) {
+    if (!this.isRunning()) {
+      throw new Error('Simple consumer is not running, cannot change invisible duration');
+    }
     const response = await this.invisibleDuration(message, invisibleDuration);
-    // Refresh receipt handle manually
-    (message as any).receiptHandle = response;
+    this.#refreshReceiptHandle(message, response);
+  }
+
+  #refreshReceiptHandle(message: MessageView, receiptHandle: string) {
+    // Update the caller-readonly receiptHandle after successful renewal without changing MessageView's public signature.
+    const mutableMessage = message as { receiptHandle: string };
+    mutableMessage.receiptHandle = receiptHandle;
   }
 
   #nextTopic() {

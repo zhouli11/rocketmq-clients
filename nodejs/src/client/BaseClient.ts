@@ -18,6 +18,7 @@
 import { debuglog } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { Metadata } from '@grpc/grpc-js';
+import { getRequestId } from '../util/rpcContext';
 import {
   Settings as SettingsPB,
   Status,
@@ -28,8 +29,10 @@ import {
   QueryRouteRequest,
   RecoverOrphanedTransactionCommand,
   VerifyMessageCommand,
+  VerifyMessageResult,
   PrintThreadStackTraceCommand,
   ReconnectEndpointsCommand,
+  NotifyUnsubscribeLiteCommand,
   TelemetryCommand,
   ThreadStackTrace,
   HeartbeatRequest,
@@ -37,7 +40,14 @@ import {
 } from '../../proto/apache/rocketmq/v2/service_pb';
 import { createResource, getRequestDateTime, sign } from '../util';
 import { TopicRouteData, Endpoints } from '../route';
-import { ClientException, StatusChecker } from '../exception';
+import { ClientException, NotFoundException, StatusChecker } from '../exception';
+import {
+  CompositedMessageInterceptor,
+  GeneralMessage,
+  MessageInterceptor,
+  MessageInterceptorContext,
+  MessageMeterInterceptor,
+} from '../hook';
 import { Settings } from './Settings';
 import { UserAgent } from './UserAgent';
 import { ILogger, getDefaultLogger } from './Logger';
@@ -45,8 +55,21 @@ import { SessionCredentials } from './SessionCredentials';
 import { RpcClientManager } from './RpcClientManager';
 import { TelemetrySession } from './TelemetrySession';
 import { ClientId } from './ClientId';
+import { ClientMeterManager } from '../metrics';
+import { Metric } from '../metrics/Metric';
 
 const debug = debuglog('rocketmq-client-nodejs:client:BaseClient');
+
+// Trigger transport self-healing (D-2) after this many consecutive heartbeat failures
+const HEARTBEAT_TRANSPORT_RECOVERY_THRESHOLD = 2;
+// Minimum interval between transport-recovery attempts per endpoints
+const TRANSPORT_RECOVERY_COOLDOWN = 30 * 1000;
+// Default bound for waiting the server-pushed Settings command during startup.
+// Java's startUp does not wait for settings at all; Node keeps the wait so
+// consumers see server-provided settings before startup() resolves, but the
+// wait must be bounded so a silent remote makes startup() reject (notifying
+// the caller) instead of hanging forever.
+const DEFAULT_FIRST_SETTINGS_TIMEOUT = 30 * 1000;
 
 export interface BaseClientOptions {
   sslEnabled?: boolean;
@@ -63,6 +86,11 @@ export interface BaseClientOptions {
   requestTimeout?: number;
   logger?: ILogger;
   topics?: string[];
+  /**
+   * Message interceptor(s) invoked around send/receive/consume/ack hook points,
+   * mirroring the Java client's MessageInterceptor chain.
+   */
+  messageInterceptor?: MessageInterceptor | MessageInterceptor[];
 }
 
 /**
@@ -81,6 +109,10 @@ export abstract class BaseClient {
   protected readonly endpoints: Endpoints;
   protected readonly isolated = new Map<string, Endpoints>();
   protected readonly requestTimeout: number;
+  // Internal-only bound for the startup wait on the first server-pushed
+  // Settings command. Deliberately NOT part of BaseClientOptions so the
+  // public API surface stays unchanged; tests may override it via a cast.
+  private firstSettingsTimeoutMs = DEFAULT_FIRST_SETTINGS_TIMEOUT;
   protected readonly topics = new Set<string>();
   protected readonly topicRouteCache = new Map<string, TopicRouteData>();
   // In-flight route query futures to avoid duplicate queries for the same topic
@@ -88,10 +120,16 @@ export abstract class BaseClient {
   protected readonly logger: ILogger;
   protected readonly rpcClientManager: RpcClientManager;
   readonly #telemetrySessions = new Map<string, TelemetrySession>();
+  readonly #compositedMessageInterceptor: CompositedMessageInterceptor;
+  protected readonly clientMeterManager: ClientMeterManager;
   #startupResolve?: () => void;
   #startupReject?: (err: Error) => void;
   #timers: NodeJS.Timeout[] = [];
   #running = false;
+  // Consecutive heartbeat failure counts keyed by endpoints facade (D-2 transport self-healing)
+  readonly #heartbeatFailureCounts = new Map<string, number>();
+  // Last transport-recovery timestamps per endpoints facade, to throttle recovery attempts
+  readonly #lastTransportRecoveryTimes = new Map<string, number>();
 
   /**
    * Get the client type.
@@ -119,7 +157,19 @@ export abstract class BaseClient {
       }
     }
 
+    if (options.topics !== undefined) {
+      if (!Array.isArray(options.topics)) {
+        throw new TypeError('topics must be an array');
+      }
+      for (const topic of options.topics) {
+        if (typeof topic !== 'string' || topic.trim().length === 0) {
+          throw new TypeError('topic must be a non-empty string');
+        }
+      }
+    }
+
     this.logger = options.logger ?? getDefaultLogger();
+    this.#compositedMessageInterceptor = new CompositedMessageInterceptor([], this.logger);
     this.sslEnabled = options.sslEnabled === true;
     this.endpoints = new Endpoints(options.endpoints);
     this.namespace = options.namespace ?? '';
@@ -128,11 +178,23 @@ export abstract class BaseClient {
     // Default request timeout is 3000ms
     this.requestTimeout = options.requestTimeout ?? 3000;
     this.rpcClientManager = new RpcClientManager(this, this.logger);
+    // Wire the metrics pipeline: a dedicated meter manager plus an interceptor
+    // that records the four RocketMQ histograms around the SEND/RECEIVE/CONSUME
+    // hook points. Mirrors Java's ClientImpl#initClientMeterManager.
+    this.clientMeterManager = new ClientMeterManager(this.clientId, () => this.getRequestMetadata(), this.logger);
+    this.addMessageInterceptor(
+      new MessageMeterInterceptor(this.clientMeterManager, this.clientId, () => this.getConsumerGroup()));
     if (options.topics) {
       for (const topic of options.topics) {
-        if (topic && topic.trim().length > 0) {
-          this.topics.add(topic);
-        }
+        this.topics.add(topic);
+      }
+    }
+    // Register message interceptors provided by the user (allowed before startup only).
+    if (options.messageInterceptor) {
+      const interceptors = Array.isArray(options.messageInterceptor)
+        ? options.messageInterceptor : [ options.messageInterceptor ];
+      for (const interceptor of interceptors) {
+        this.addMessageInterceptor(interceptor);
       }
     }
   }
@@ -149,6 +211,17 @@ export abstract class BaseClient {
       const err = new Error(`Startup the rocketmq client failed, clientId=${this.clientId}, error=${e}`);
       this.logger.error(err);
       err.cause = e;
+      // Release everything acquired by the failed startup before surfacing
+      // the error, mirroring Java PushConsumerImpl#startUp which calls
+      // shutDown() before rethrowing. Otherwise the route/settings/heartbeat
+      // timers and telemetry sessions keep running on an instance whose
+      // startup() rejected and which the caller is about to abandon.
+      try {
+        await this.shutdown();
+      } catch (cleanupError) {
+        this.logger.warn('Failed to clean up after the startup failure, clientId=%s, error=%s',
+          this.clientId, cleanupError instanceof Error ? cleanupError.message : String(cleanupError));
+      }
       throw err;
     }
     this.logger.info('Startup the rocketmq client successfully, clientId=%s', this.clientId);
@@ -158,79 +231,130 @@ export abstract class BaseClient {
     this.logger.info('Begin to execute startup flow, clientId=%s, topics=%d',
       this.clientId, this.topics.size);
 
-    // Fetch topic route with retry mechanism (align with Java client)
-    const maxAttempts = 3;
-    let lastError: Error | undefined;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        await this.updateRoutes();
-        this.logger.info('Fetch topic route successfully during startup, clientId=%s, attempt=%d',
-          this.clientId, attempt);
-        break;
-      } catch (e) {
-        lastError = e as Error;
-        if (attempt < maxAttempts) {
-          const backoffMs = 1000 * attempt; // Simple linear backoff: 1s, 2s, 3s
-          this.logger.warn('Fetch topic route failed during startup, will retry, clientId=%s, attempt=%d/%d, error=%s, backoff=%dms',
-            this.clientId, attempt, maxAttempts, e instanceof Error ? e.message : String(e), backoffMs);
-          await this.sleep(backoffMs);
-        } else {
-          this.logger.error('Fetch topic route failed after %d attempts, clientId=%s, error=%s',
-            maxAttempts, this.clientId, e instanceof Error ? e.message : String(e));
-        }
-      }
-    }
-
-    if (lastError && !this.topicRouteCache.size) {
-      throw new Error(`Failed to fetch topic routes after ${maxAttempts} attempts`, { cause: lastError });
-    }
-
-    this.logger.info('Topic routes updated, clientId=%s', this.clientId);
-    // update topic route every 30s
-    this.#timers.push(setInterval(async () => {
-      try {
-        await this.updateRoutes();
-      } catch (e) {
-        this.logger.error('Failed to update routes periodically, clientId=%s, error=%s',
-          this.clientId, e instanceof Error ? e.message : String(e));
-      }
-    }, 30000));
-
-    // sync settings every 5m
-    this.#timers.push(setInterval(async () => {
-      try {
-        this.#syncSettings();
-      } catch (e) {
-        this.logger.error('Failed to sync settings, clientId=%s, error=%s',
-          this.clientId, e instanceof Error ? e.message : String(e));
-      }
-    }, 5 * 60000));
-
-    // heartbeat every 10s
-    this.#timers.push(setInterval(async () => {
-      this.#doHeartbeat();
-    }, 10000));
-
-    // doStats every 60s
-    // doStats()
-
-    if (this.topics.size > 0) {
-      this.logger.info('Waiting for first onSettingsCommand, clientId=%s', this.clientId);
-      // wait for this first onSettingsCommand call
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      await new Promise<void>((resolve, reject) => {
+    // Create the first-settings promise before any await: updateRoutes() below opens
+    // telemetry sessions and syncs settings while it is still iterating the topics, so a
+    // server-pushed Settings callback can fire long before the code below reaches the
+    // await. Registering the resolvers only at the await point would silently drop that
+    // first callback and leave startup hanging until the periodic settings sync fires
+    // (5 minutes later).
+    const firstSettingsPromise = this.topics.size > 0
+      ? new Promise<void>((resolve, reject) => {
         this.#startupReject = reject;
         this.#startupResolve = resolve;
-      });
-      this.logger.info('Received first onSettingsCommand, clientId=%s', this.clientId);
+      })
+      : undefined;
+    // A status-only telemetry command can reach onUnknownCommand() while
+    // updateRoutes() (or its retry backoff) is still pending, rejecting this
+    // promise before the await below attaches a rejection handler. Under
+    // Node.js's default unhandled-rejection behavior that terminates the
+    // process even though startup() would surface the error to its caller,
+    // so attach a no-op handler immediately; the await below still observes
+    // the error and propagates it to the caller.
+    void firstSettingsPromise?.catch(() => undefined);
+
+    try {
+      // Fetch topic route with retry mechanism (align with Java client)
+      const maxAttempts = 3;
+      let fetched = false;
+      let lastError: Error | undefined;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await this.updateRoutes();
+          this.logger.info('Fetch topic route successfully during startup, clientId=%s, attempt=%d',
+            this.clientId, attempt);
+          fetched = true;
+          break;
+        } catch (e) {
+          lastError = e as Error;
+          // Not-found errors will never succeed on retry — fail fast, aligned
+          // with the Java client which surfaces NotFoundException immediately.
+          if (e instanceof NotFoundException) {
+            throw e;
+          }
+          if (attempt < maxAttempts) {
+            const backoffMs = 1000 * attempt; // Simple linear backoff: 1s, 2s, 3s
+            this.logger.warn('Fetch topic route failed during startup, will retry, clientId=%s, attempt=%d/%d, error=%s, backoff=%dms',
+              this.clientId, attempt, maxAttempts, e instanceof Error ? e.message : String(e), backoffMs);
+            await this.sleep(backoffMs);
+          } else {
+            this.logger.error('Fetch topic route failed after %d attempts, clientId=%s, error=%s',
+              maxAttempts, this.clientId, e instanceof Error ? e.message : String(e));
+          }
+        }
+      }
+
+      // Every topic must be routable, mirroring Java ClientImpl#startUp which fails
+      // after the last attempt even if some topics were fetched successfully.
+      if (!fetched) {
+        throw new Error(`Failed to fetch topic routes after ${maxAttempts} attempts`, { cause: lastError });
+      }
+
+      this.logger.info('Topic routes updated, clientId=%s', this.clientId);
+      // update topic route every 30s
+      this.#timers.push(setInterval(async () => {
+        try {
+          await this.updateRoutes();
+        } catch (e) {
+          this.logger.error('Failed to update routes periodically, clientId=%s, error=%s',
+            this.clientId, e instanceof Error ? e.message : String(e));
+        }
+      }, 30000));
+
+      // sync settings every 5m
+      this.#timers.push(setInterval(async () => {
+        try {
+          this.#syncSettings();
+        } catch (e) {
+          this.logger.error('Failed to sync settings, clientId=%s, error=%s',
+            this.clientId, e instanceof Error ? e.message : String(e));
+        }
+      }, 5 * 60000));
+
+      // heartbeat every 10s
+      this.#timers.push(setInterval(async () => {
+        this.doHeartbeat();
+      }, 10000));
+
+      if (firstSettingsPromise) {
+        this.logger.info('Waiting for first onSettingsCommand, clientId=%s, timeout=%dms',
+          this.clientId, this.firstSettingsTimeoutMs);
+        await this.#awaitFirstSettings(firstSettingsPromise);
+        this.logger.info('Received first onSettingsCommand, clientId=%s', this.clientId);
+      }
+      this.#running = true;
+    } finally {
+      // Never leave the resolvers dangling across exits: on the early-throw
+      // (route fetch failure) and first-settings rejection paths they would
+      // otherwise settle an abandoned promise long after startup is over.
       this.#startupReject = undefined;
       this.#startupResolve = undefined;
     }
-    this.#running = true;
   }
 
   isRunning(): boolean {
     return this.#running;
+  }
+
+  /**
+   * Bound the wait for the first server-pushed Settings command so a silent
+   * remote makes startup() reject with a clear error instead of hanging
+   * forever; the rejection also triggers the startup cleanup path.
+   */
+  async #awaitFirstSettings(firstSettingsPromise: Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(
+          `Timed out waiting for the first settings command within ${this.firstSettingsTimeoutMs}ms, ` +
+          `clientId=${this.clientId}`,
+        )), this.firstSettingsTimeoutMs);
+      });
+      await Promise.race([ firstSettingsPromise, timeoutPromise ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   protected sleep(ms: number): Promise<void> {
@@ -260,16 +384,27 @@ export abstract class BaseClient {
     // 4. Close RPC connections
     this.rpcClientManager.close();
 
+    // 4.5 Close the metrics export pipeline (flushes pending exports and releases
+    // the OTLP/gRPC channel). Mirrors ClientImpl#shutdown's meter manager close.
+    await this.clientMeterManager.shutdown();
+
     // 5. Clear caches
     this.topicRouteCache.clear();
     this.inflightRouteFutures.clear();
     this.isolated.clear();
 
     this.logger.info('Shutdown the rocketmq client successfully, clientId=%s', this.clientId);
-    this.logger.close && this.logger.close();
+    // The default logger is shared by the process and an injected logger is owned
+    // by the caller, so the client closes neither; late callbacks may still log.
   }
 
-  async #doHeartbeat() {
+  /**
+   * Send one heartbeat round to every route endpoint, mirroring Java
+   * ClientImpl#doHeartbeat. TypeScript-private (not #private) so regression
+   * tests can invoke it through a cast; it stays invisible on the public API
+   * surface (.d.ts exposes it as private and subclasses cannot access it).
+   */
+  private async doHeartbeat() {
     try {
       const request = this.wrapHeartbeatRequest();
       const endpointsList = this.getTotalRouteEndpoints();
@@ -277,18 +412,76 @@ export abstract class BaseClient {
         debug('No endpoints available for heartbeat, clientId=%s', this.clientId);
         return;
       }
-      for (const endpoints of endpointsList) {
-        try {
-          await this.rpcClientManager.heartbeat(endpoints, request, this.requestTimeout);
-        } catch (e) {
-          // Log but don't throw - heartbeat is best-effort
-          this.logger.warn('Heartbeat failed for endpoints=%s, clientId=%s, error=%s',
-            endpoints.facade, this.clientId, e instanceof Error ? e.message : String(e));
-        }
-      }
+      // Send heartbeats concurrently so a slow endpoint does not block the others.
+      await Promise.all(endpointsList.map(endpoints => this.#heartbeat(endpoints, request)));
     } catch (e) {
       this.logger.error('Unexpected error in heartbeat, clientId=%s, error=%s',
         this.clientId, e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async #heartbeat(endpoints: Endpoints, request: HeartbeatRequest) {
+    try {
+      const response = await this.rpcClientManager.heartbeat(endpoints, request, this.requestTimeout);
+      // Business-level errors (e.g. UNRECOGNIZED_CLIENT_TYPE when the
+      // remote no longer holds this client's settings) arrive as normal
+      // gRPC responses; without this check the client stays blind to
+      // settings loss and never re-registers. Mirrors Java
+      // ClientImpl#doHeartbeat which checks the response status.
+      StatusChecker.check(response.getStatus()?.toObject(), getRequestId(response));
+      // Heartbeat succeeded: the remote is reachable again, so rejoin any
+      // isolated endpoints (mirrors Java ClientImpl#doHeartbeat).
+      if (this.isolated.delete(endpoints.facade)) {
+        this.logger.info('Isolated endpoints rejoined after successful heartbeat, endpoints=%s, clientId=%s',
+          endpoints.facade, this.clientId);
+      }
+      this.#heartbeatFailureCounts.delete(endpoints.facade);
+    } catch (e) {
+      // Log but don't throw - heartbeat is best-effort
+      this.logger.warn('Heartbeat failed for endpoints=%s, clientId=%s, error=%s',
+        endpoints.facade, this.clientId, e instanceof Error ? e.message : String(e));
+      this.#onHeartbeatFailure(endpoints);
+    }
+  }
+
+  /**
+   * Handle a heartbeat failure: after consecutive failures, rebuild the transport
+   * layer for the affected endpoints (evict the stale RpcClient channel and refresh
+   * the telemetry session), throttled by a per-endpoints cooldown.
+   */
+  #onHeartbeatFailure(endpoints: Endpoints) {
+    const failureCount = (this.#heartbeatFailureCounts.get(endpoints.facade) ?? 0) + 1;
+    this.#heartbeatFailureCounts.set(endpoints.facade, failureCount);
+    if (failureCount < HEARTBEAT_TRANSPORT_RECOVERY_THRESHOLD) {
+      return;
+    }
+    const now = Date.now();
+    if (now - (this.#lastTransportRecoveryTimes.get(endpoints.facade) ?? 0) < TRANSPORT_RECOVERY_COOLDOWN) {
+      debug('Transport recovery throttled by cooldown, endpoints=%s, clientId=%s',
+        endpoints.facade, this.clientId);
+      return;
+    }
+    this.#lastTransportRecoveryTimes.set(endpoints.facade, now);
+    this.logger.warn('Consecutive heartbeat failures detected, rebuilding transport layer, endpoints=%s, failureCount=%d, clientId=%s',
+      endpoints.facade, failureCount, this.clientId);
+    // 1. Evict the possibly stale RpcClient so a fresh channel is established on next use.
+    try {
+      this.rpcClientManager.evict(endpoints);
+    } catch (e) {
+      this.logger.warn('Failed to evict rpc client, endpoints=%s, clientId=%s, error=%s',
+        endpoints.facade, this.clientId, e instanceof Error ? e.message : String(e));
+    }
+    // 2. Release and drop the telemetry session, then eagerly rebuild it to re-sync settings.
+    const session = this.#telemetrySessions.get(endpoints.facade);
+    if (session) {
+      session.release();
+      this.#telemetrySessions.delete(endpoints.facade);
+    }
+    try {
+      this.getTelemetrySession(endpoints).syncSettings();
+    } catch (e) {
+      this.logger.warn('Failed to rebuild telemetry session, endpoints=%s, clientId=%s, error=%s',
+        endpoints.facade, this.clientId, e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -356,12 +549,12 @@ export abstract class BaseClient {
 
   async #fetchTopicRoute(topic: string) {
     const req = new QueryRouteRequest();
-    req.setTopic(createResource(topic));
+    req.setTopic(createResource(topic, this.namespace));
     req.setEndpoints(this.endpoints.toProtobuf());
 
     try {
       const response = await this.rpcClientManager.queryRoute(this.endpoints, req, this.requestTimeout);
-      StatusChecker.check(response.getStatus()?.toObject());
+      StatusChecker.check(response.getStatus()?.toObject(), getRequestId(response));
       const topicRouteData = new TopicRouteData(response.getMessageQueuesList());
       const newEndpoints = this.findNewRouteEndpoints(topicRouteData.getTotalEndpoints());
       for (const endpoints of newEndpoints) {
@@ -444,6 +637,15 @@ export abstract class BaseClient {
     return metadata;
   }
 
+  /**
+   * Consumer group of this client, used as a metric attribute for consumer
+   * histograms/gauges. Producers have no consumer group, so the base
+   * implementation returns undefined; Consumer overrides this.
+   */
+  getConsumerGroup(): string | undefined {
+    return undefined;
+  }
+
   protected abstract getSettings(): Settings;
 
   /**
@@ -465,13 +667,31 @@ export abstract class BaseClient {
 
   /**
    * Notify remote that current client is prepared to be terminated.
+   *
+   * Best-effort like Java ClientImpl#notifyClientTermination: a failing or
+   * unreachable endpoint is only logged, so shutdown always goes on to
+   * release the telemetry sessions, RPC channels and meters.
    */
   async #notifyClientTermination() {
     this.logger.info('Notify remote that client is terminated, clientId=%s', this.clientId);
-    const request = this.wrapNotifyClientTerminationRequest();
-    for (const endpoints of this.getTotalRouteEndpoints()) {
-      await this.rpcClientManager.notifyClientTermination(endpoints, request, this.requestTimeout);
+    let request: NotifyClientTerminationRequest;
+    try {
+      request = this.wrapNotifyClientTerminationRequest();
+    } catch (e) {
+      this.logger.error('[Bug] Failed to wrap notify client termination request, clientId=%s, error=%s',
+        this.clientId, e instanceof Error ? e.message : String(e));
+      return;
     }
+    const endpointsList = this.getTotalRouteEndpoints();
+    const results = await Promise.allSettled(endpointsList.map(endpoints =>
+      this.rpcClientManager.notifyClientTermination(endpoints, request, this.requestTimeout)));
+    results.forEach((result, i) => {
+      if (result.status === 'rejected') {
+        const e = result.reason;
+        this.logger.warn('Failed to notify remote that client is terminated, clientId=%s, endpoints=%s, error=%s',
+          this.clientId, endpointsList[i].facade, e instanceof Error ? e.message : String(e));
+      }
+    });
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -481,7 +701,7 @@ export abstract class BaseClient {
 
   onUnknownCommand(endpoints: Endpoints, status: Status.AsObject) {
     try {
-      StatusChecker.check(status);
+      StatusChecker.check(status, getRequestId(status));
     } catch (err) {
       this.logger.error('Get error status from telemetry session, status=%j, endpoints=%j, clientId=%s',
         status, endpoints, this.clientId);
@@ -492,41 +712,83 @@ export abstract class BaseClient {
   onSettingsCommand(_endpoints: Endpoints, settings: SettingsPB) {
     this.logger.info('Received settings command, clientId=%s, settings=%j',
       this.clientId, settings.toObject());
-    // final Metric metric = new Metric(settings.getMetric());
-    // clientMeterManager.reset(metric);
+    const metric = new Metric(settings.getMetric());
+    this.clientMeterManager.reset(metric);
     this.getSettings().sync(settings);
     this.logger.info('Sync settings=%j, clientId=%s', this.getSettings(), this.clientId);
     this.#startupResolve && this.#startupResolve();
   }
 
   onRecoverOrphanedTransactionCommand(_endpoints: Endpoints, command: RecoverOrphanedTransactionCommand) {
+    // The base client does not support transactions; subclasses (e.g. Producer) override
+    // this method to recover orphaned transactional messages. Mirroring the Java client
+    // (ClientImpl#onRecoverOrphanedTransactionCommand), no reply is sent back to remote.
     this.logger.warn('Ignore orphaned transaction recovery command from remote, which is not expected, clientId=%s, command=%j',
       this.clientId, command.toObject());
-    // const telemetryCommand = new TelemetryCommand();
-    // telemetryCommand.setStatus(new Status().setCode(Code.NOT_IMPLEMENTED));
-    // telemetryCommand.setRecoverOrphanedTransactionCommand(new RecoverOrphanedTransactionCommand());
-    // this.telemetry(endpoints, telemetryCommand);
   }
 
   onVerifyMessageCommand(endpoints: Endpoints, command: VerifyMessageCommand) {
     const obj = command.toObject();
     this.logger.warn('Ignore verify message command from remote, which is not expected, clientId=%s, command=%j',
       this.clientId, obj);
+    // Respond with VerifyMessageResult carrying the same nonce, mirroring the Java
+    // client (BaseClient#onVerifyMessageCommand), instead of echoing the command.
     const telemetryCommand = new TelemetryCommand();
     telemetryCommand.setStatus(new Status().setCode(Code.NOT_IMPLEMENTED));
-    telemetryCommand.setVerifyMessageCommand(new VerifyMessageCommand().setNonce(obj.nonce));
+    telemetryCommand.setVerifyMessageResult(new VerifyMessageResult().setNonce(obj.nonce));
     this.telemetry(endpoints, telemetryCommand);
+  }
+
+  /**
+   * Handle the notify-unsubscribe-lite command sent by remote when a lite topic
+   * subscription must be dropped (e.g. quota violation or administrative action).
+   *
+   * The base client ignores it, mirroring Java ClientImpl#onNotifyUnsubscribeLiteCommand;
+   * lite consumers override it to drive their lite subscription manager.
+   */
+  onNotifyUnsubscribeLiteCommand(endpoints: Endpoints, command: NotifyUnsubscribeLiteCommand) {
+    this.logger.warn('Ignore notify unsubscribe lite command from remote, which is not expected, clientId=%s, endpoints=%s, command=%j',
+      this.clientId, endpoints.facade, command.toObject());
   }
 
   onPrintThreadStackTraceCommand(endpoints: Endpoints, command: PrintThreadStackTraceCommand) {
     const obj = command.toObject();
-    this.logger.warn('Ignore orphaned transaction recovery command from remote, which is not expected, clientId=%s, command=%j',
+    this.logger.info('Received print thread stack trace command from remote, clientId=%s, command=%j',
       this.clientId, obj);
-    const nonce = obj.nonce;
     const telemetryCommand = new TelemetryCommand();
-    telemetryCommand.setThreadStackTrace(new ThreadStackTrace().setThreadStackTrace('mock stack').setNonce(nonce));
+    telemetryCommand.setThreadStackTrace(new ThreadStackTrace()
+      .setThreadStackTrace(this.#buildProcessDiagnostics())
+      .setNonce(obj.nonce));
     telemetryCommand.setStatus(new Status().setCode(Code.OK));
     this.telemetry(endpoints, telemetryCommand);
+  }
+
+  /**
+   * Build Node.js process diagnostics in place of Java-style thread stack traces.
+   * Java sends per-thread stacks via ThreadMXBean; Node.js is single-threaded per
+   * process, so we expose the closest equivalent runtime snapshot.
+   */
+  #buildProcessDiagnostics(): string {
+    const mem = process.memoryUsage();
+    const formatBytes = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(2)}MB`;
+    const lines = [
+      `Process: pid=${process.pid}, node=${process.version}, platform=${process.platform}, arch=${process.arch}`,
+      `Uptime: ${process.uptime().toFixed(3)}s`,
+      `Memory: rss=${formatBytes(mem.rss)}, heapUsed=${formatBytes(mem.heapUsed)}, ` +
+        `heapTotal=${formatBytes(mem.heapTotal)}, external=${formatBytes(mem.external)}, ` +
+        `arrayBuffers=${formatBytes(mem.arrayBuffers)}`,
+    ];
+    try {
+      const activeHandles = (process as unknown as { _getActiveHandles?: () => object[] })._getActiveHandles?.() ?? [];
+      lines.push(`Active handles: ${activeHandles.length}`);
+      for (const handle of activeHandles.slice(0, 20)) {
+        const name = handle?.constructor?.name ?? typeof handle;
+        lines.push(`  - ${name}`);
+      }
+    } catch {
+      // active handles are best-effort
+    }
+    return lines.join('\n');
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -545,6 +807,45 @@ export abstract class BaseClient {
    */
   getEndpoints(): Endpoints {
     return this.endpoints;
+  }
+
+  /**
+   * Add a message interceptor to the client. Interceptors can only be registered
+   * before the client is running, mirroring Java ClientImpl#addMessageInterceptor.
+   */
+  addMessageInterceptor(messageInterceptor: MessageInterceptor) {
+    if (this.isRunning()) {
+      this.logger.warn('Message interceptor can only be added before the client is running, ignore it, clientId=%s',
+        this.clientId);
+      return;
+    }
+    this.#compositedMessageInterceptor.addInterceptor(messageInterceptor);
+  }
+
+  /**
+   * Invoke the interceptor chain before a hook point is executed.
+   */
+  doBefore(context: MessageInterceptorContext, generalMessages: GeneralMessage[]) {
+    try {
+      this.#compositedMessageInterceptor.doBefore(context, generalMessages);
+    } catch (t) {
+      // Should never reach here, the composite interceptor guards each interceptor.
+      this.logger.error('[Bug] Exception raised while handling messages, clientId=%s, error=%s',
+        this.clientId, t);
+    }
+  }
+
+  /**
+   * Invoke the interceptor chain after a hook point is executed.
+   */
+  doAfter(context: MessageInterceptorContext, generalMessages: GeneralMessage[]) {
+    try {
+      this.#compositedMessageInterceptor.doAfter(context, generalMessages);
+    } catch (t) {
+      // Should never reach here, the composite interceptor guards each interceptor.
+      this.logger.error('[Bug] Exception raised while handling messages, clientId=%s, error=%s',
+        this.clientId, t);
+    }
   }
 
   /**

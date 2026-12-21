@@ -82,8 +82,8 @@ func TestNewLitePushConsumer(t *testing.T) {
 		t.Errorf("expected client type LITE_PUSH_CONSUMER, got %v", dlpc.pcSettings.clientType)
 	}
 
-	if !dlpc.pcSettings.isFifo {
-		t.Error("expected isFifo to be true for lite push consumer")
+	if dlpc.pcSettings.isFifo {
+		t.Error("expected isFifo to be decided by the server settings, got true before startup")
 	}
 }
 
@@ -125,6 +125,9 @@ func createTestLitePushConsumer(t *testing.T) (*defaultLitePushConsumer, error) 
 	}
 
 	dlpc.cli.clientManager = mockedClientManager
+
+	// lite subscription sync reports to route endpoints, so give the test client a route
+	dlpc.cli.router.Store("bind-topic", []*v2.MessageQueue{{Broker: &v2.Broker{Endpoints: fakeEndpoints()}}})
 
 	if dlpc.cli != dlpc.defaultPushConsumer.cli {
 		t.Errorf("Expected dlpc.cli and dlpc.defaultPushConsumer.cli to be the same instance")
@@ -496,8 +499,8 @@ func TestLitePushConsumerSettings_applySettingsCommand(t *testing.T) {
 		t.Errorf("expected max lite topic size %d, got %d", maxSize, dlpc.liteSubscriptionManager.maxLiteTopicSize)
 	}
 
-	if !settings.isFifo {
-		t.Error("expected isFifo to be forced to true")
+	if settings.isFifo {
+		t.Error("expected isFifo to follow the fifo flag pushed by the server, got true")
 	}
 }
 

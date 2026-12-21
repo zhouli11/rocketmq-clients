@@ -37,6 +37,22 @@ pub(crate) enum ClientType {
     #[allow(dead_code)]
     PullConsumer = 4,
     LitePushConsumer = 5,
+    LiteSimpleConsumer = 6,
+}
+
+/// Printed like Java's `ClientType` enum, so that the client logs read the same.
+impl std::fmt::Display for ClientType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            ClientType::Producer => "PRODUCER",
+            ClientType::PushConsumer => "PUSH_CONSUMER",
+            ClientType::SimpleConsumer => "SIMPLE_CONSUMER",
+            ClientType::PullConsumer => "PULL_CONSUMER",
+            ClientType::LitePushConsumer => "LITE_PUSH_CONSUMER",
+            ClientType::LiteSimpleConsumer => "LITE_SIMPLE_CONSUMER",
+        };
+        f.write_str(name)
+    }
 }
 
 #[derive(Debug)]
@@ -66,7 +82,15 @@ impl Endpoints {
 
     const ENDPOINT_SEPARATOR: &'static str = ",";
     const ADDRESS_SEPARATOR: &'static str = ":";
+    const HTTP_PREFIX: &'static str = "http://";
+    const HTTPS_PREFIX: &'static str = "https://";
 
+    /// Parse an endpoint url such as `localhost:8081` or `127.0.0.1:8081,127.0.0.2:8081`.
+    ///
+    /// A single address may start with `http://` or `https://`, which is removed. The prefix
+    /// does not enable TLS, use [`crate::conf::ClientOption::set_enable_tls`] for that.
+    ///
+    /// Reference Java: `Endpoints(String)` strips the same prefixes for a single address.
     pub(crate) fn from_url(endpoint_url: &str) -> Result<Self, ClientError> {
         if endpoint_url.is_empty() {
             return Err(ClientError::new(
@@ -76,6 +100,17 @@ impl Endpoints {
             )
             .with_context("url", endpoint_url));
         }
+
+        let endpoint_url = if endpoint_url.contains(Self::ENDPOINT_SEPARATOR) {
+            endpoint_url
+        } else {
+            let endpoint_url = endpoint_url
+                .strip_prefix(Self::HTTP_PREFIX)
+                .unwrap_or(endpoint_url);
+            endpoint_url
+                .strip_prefix(Self::HTTPS_PREFIX)
+                .unwrap_or(endpoint_url)
+        };
 
         let mut scheme = AddressScheme::DomainName;
         let mut urls = Vec::new();
@@ -337,6 +372,19 @@ impl MessageQueue {
         ))
     }
 
+    /// Printed like Java's `MessageQueueImpl#toString`: `<broker>.<topic>.<queueId>`.
+    pub(crate) fn display(&self) -> String {
+        let topic = if self.topic.resource_namespace.is_empty() {
+            self.topic.name.clone()
+        } else {
+            format!(
+                "Resource{{name={}, namespace={}}}",
+                self.topic.name, self.topic.resource_namespace
+            )
+        };
+        format!("{}.{}.{}", self.broker.name, topic, self.id)
+    }
+
     pub(crate) fn to_pb_message_queue(&self) -> pb::MessageQueue {
         pb::MessageQueue {
             id: self.id,
@@ -354,6 +402,43 @@ mod tests {
     use crate::model::common::Endpoints;
     use crate::pb;
     use crate::pb::{Address, AddressScheme};
+
+    #[test]
+    fn client_type_and_message_queue_are_printed_like_java() {
+        use crate::model::common::{ClientType, MessageQueue};
+
+        assert_eq!(ClientType::Producer.to_string(), "PRODUCER");
+        assert_eq!(ClientType::PushConsumer.to_string(), "PUSH_CONSUMER");
+        assert_eq!(ClientType::SimpleConsumer.to_string(), "SIMPLE_CONSUMER");
+        assert_eq!(
+            ClientType::LitePushConsumer.to_string(),
+            "LITE_PUSH_CONSUMER"
+        );
+        assert_eq!(
+            ClientType::LiteSimpleConsumer.to_string(),
+            "LITE_SIMPLE_CONSUMER"
+        );
+
+        let mut mq = MessageQueue {
+            id: 3,
+            topic: pb::Resource {
+                name: "topic".to_string(),
+                resource_namespace: "".to_string(),
+            },
+            broker: pb::Broker {
+                name: "broker-a".to_string(),
+                ..Default::default()
+            },
+            accept_message_types: vec![],
+            permission: 0,
+        };
+        assert_eq!(mq.display(), "broker-a.topic.3");
+        mq.topic.resource_namespace = "ns".to_string();
+        assert_eq!(
+            mq.display(),
+            "broker-a.Resource{name=topic, namespace=ns}.3"
+        );
+    }
 
     #[test]
     fn parse_domain_endpoint_url() {
@@ -386,6 +471,28 @@ mod tests {
         assert_eq!(inner.addresses.len(), 1);
         assert_eq!(inner.addresses[0].host, "::1");
         assert_eq!(inner.addresses[0].port, 8080);
+    }
+
+    #[test]
+    fn parse_endpoint_url_with_http_prefix() {
+        // Reference Java: EndpointsTest#testEndpointsWithDomainPortAndHttp(s)Prefix.
+        for url in ["http://localhost:8080", "https://localhost:8080"] {
+            let endpoints = Endpoints::from_url(url).unwrap();
+            assert_eq!(endpoints.endpoint_url(), "localhost:8080");
+            assert_eq!(endpoints.scheme(), AddressScheme::DomainName);
+            let inner = endpoints.into_inner();
+            assert_eq!(inner.addresses.len(), 1);
+            assert_eq!(inner.addresses[0].host, "localhost");
+            assert_eq!(inner.addresses[0].port, 8080);
+        }
+
+        let endpoints = Endpoints::from_url("http://127.0.0.1:8080").unwrap();
+        assert_eq!(endpoints.endpoint_url(), "127.0.0.1:8080");
+        assert_eq!(endpoints.scheme(), AddressScheme::IPv4);
+
+        let err = Endpoints::from_url("http://localhost").err().unwrap();
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert_eq!(err.message, "port in endpoint url is missing");
     }
 
     #[test]

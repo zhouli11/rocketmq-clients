@@ -15,14 +15,14 @@
  * limitations under the License.
  */
 
-import { ClientType } from '../../proto/apache/rocketmq/v2/definition_pb';
+import { ClientType, Settings as SettingsPB } from '../../proto/apache/rocketmq/v2/definition_pb';
 import { NotifyUnsubscribeLiteCommand } from '../../proto/apache/rocketmq/v2/service_pb';
 import { Resource } from '../route/Resource';
 import { Endpoints, TopicRouteData } from '../route';
 import { PushConsumer, PushConsumerOptions } from './PushConsumer';
 import { LitePushConsumer } from './LitePushConsumer';
 import { OffsetOption } from './OffsetOption';
-import { LiteSubscriptionManager } from './LiteSubscriptionManager';
+import { LiteConsumerSupport } from './LiteConsumerSupport';
 import { FilterExpression } from './FilterExpression';
 import { LiteFifoConsumeService } from './LiteFifoConsumeService';
 import { LiteStandardConsumeService } from './LiteStandardConsumeService';
@@ -52,7 +52,7 @@ export interface LitePushConsumerOptions extends PushConsumerOptions {
  * because it uses the assignment-based message delivery mechanism managed by the server.</p>
  */
 export class LitePushConsumerImpl extends PushConsumer implements LitePushConsumer {
-  private readonly liteSubscriptionManager: LiteSubscriptionManager;
+  private readonly liteSubscriptionManager: LiteConsumerSupport;
   private readonly bindTopic: Resource;
   readonly #messageListener: MessageListener;
   readonly #enableFifoConsumeAccelerator: boolean;
@@ -73,7 +73,7 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
     this.bindTopic = new Resource(options.namespace, options.bindTopic);
 
     const groupResource = new Resource(options.namespace, options.consumerGroup);
-    this.liteSubscriptionManager = new LiteSubscriptionManager(
+    this.liteSubscriptionManager = new LiteConsumerSupport(
       this,
       this.bindTopic,
       groupResource,
@@ -90,15 +90,18 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
     if (!this.#messageListener) {
       throw new Error('messageListener should not be null');
     }
+    const consumptionThreadCount = this.getPushConsumerSettings().getConsumptionThreadCount();
     if (this.getPushConsumerSettings().isFifo()) {
       this.logger.info(
         'Create lite FIFO consume service, consumerGroup=%s, clientId=%s, enableFifoConsumeAccelerator=%s',
         this.consumerGroup, this.clientId, this.#enableFifoConsumeAccelerator,
       );
-      return new LiteFifoConsumeService(this.clientId, this.#messageListener, this.#enableFifoConsumeAccelerator);
+      return new LiteFifoConsumeService(this.clientId, this.#messageListener, this.#enableFifoConsumeAccelerator,
+        this, this.consumerGroup, this.logger, consumptionThreadCount);
     }
     this.logger.info('Create lite standard consume service, consumerGroup=%s, clientId=%s', this.consumerGroup, this.clientId);
-    return new LiteStandardConsumeService(this.clientId, this.#messageListener);
+    return new LiteStandardConsumeService(this.clientId, this.#messageListener, this, this.consumerGroup, this.logger,
+      consumptionThreadCount);
   }
 
   /**
@@ -111,13 +114,11 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
   }
 
   /**
-   * Override to disable standard assignment scanning for lite consumers.
-   * LitePushConsumer uses Lite Subscription mechanism instead of assignments.
+   * Route updates do not create queues; Lite Push uses the parent's assignment scans to maintain ProcessQueues.
    */
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   protected onTopicRouteDataUpdate(_topic: string, _topicRouteData: TopicRouteData) {
-    // Lite consumers do not use standard assignment mechanism
-    // They rely on LiteSubscriptionManager for message delivery
+    // LiteSubscriptionManager maintains subscriptions; server assignments determine receive queues.
   }
 
   /**
@@ -127,8 +128,7 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    * It must be called before the consumer can receive messages.</p>
    */
   async startup() {
-    await super.startup();
-    this.liteSubscriptionManager.startUp();
+    await this.liteSubscriptionManager.startConsumer(() => super.startup());
   }
 
   /**
@@ -138,8 +138,7 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    * and stopping the lite subscription manager.</p>
    */
   async shutdown() {
-    this.liteSubscriptionManager.shutdown();
-    await super.shutdown();
+    await this.liteSubscriptionManager.shutdownConsumer(() => super.shutdown());
   }
 
   /**
@@ -167,10 +166,7 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
   async subscribeLite(liteTopic: string, offsetOption: OffsetOption): Promise<void>;
 
   async subscribeLite(liteTopic: string, offsetOption?: OffsetOption): Promise<void> {
-    if (!liteTopic || liteTopic.trim().length === 0) {
-      throw new Error('liteTopic should not be blank');
-    }
-    await this.liteSubscriptionManager.subscribeLite(liteTopic, offsetOption ?? null);
+    await this.liteSubscriptionManager.subscribeLite(liteTopic, offsetOption);
   }
 
   /**
@@ -182,9 +178,6 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    * @param liteTopic - The name of the lite topic to unsubscribe from
    */
   async unsubscribeLite(liteTopic: string): Promise<void> {
-    if (!liteTopic || liteTopic.trim().length === 0) {
-      throw new Error('liteTopic should not be blank');
-    }
     await this.liteSubscriptionManager.unsubscribeLite(liteTopic);
   }
 
@@ -218,9 +211,12 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    * <p>This method is called when the server sends a notification to unsubscribe
    * from a lite topic, typically due to quota violations or administrative actions.</p>
    *
+   * @param endpoints - The remote endpoints which sent the command
    * @param command - The unsubscribe command from the server
    */
-  onNotifyUnsubscribeLiteCommand(command: NotifyUnsubscribeLiteCommand) {
+  onNotifyUnsubscribeLiteCommand(endpoints: Endpoints, command: NotifyUnsubscribeLiteCommand) {
+    this.logger.info('Received notify unsubscribe lite command, liteTopic=%s, endpoints=%s, clientId=%s',
+      command.getLiteTopic(), endpoints.facade, this.clientId);
     this.liteSubscriptionManager.onNotifyUnsubscribeLiteCommand(command);
   }
 
@@ -233,7 +229,10 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    * @param endpoints - The server endpoints
    * @param settings - The settings configuration
    */
-  onSettingsCommand(endpoints: any, settings: any) {
+  onSettingsCommand(endpoints: Endpoints, settings: SettingsPB): void;
+  // Preserve the public broad overload; implement handling with the same protocol types as the parent.
+  onSettingsCommand(endpoints: any, settings: any): void;
+  onSettingsCommand(endpoints: Endpoints, settings: SettingsPB): void {
     super.onSettingsCommand(endpoints, settings);
     this.liteSubscriptionManager.sync(settings);
   }
@@ -277,5 +276,15 @@ export class LitePushConsumerImpl extends PushConsumer implements LitePushConsum
    */
   getRequestTimeout(): number {
     return this.requestTimeout;
+  }
+
+  /**
+   * Endpoints the lite subscription manager should sync to: every endpoint
+   * present in the consumed routes.
+   *
+   * @internal
+   */
+  getSyncEndpoints(): Endpoints[] {
+    return this.getTotalRouteEndpoints();
   }
 }

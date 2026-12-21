@@ -26,8 +26,6 @@ import (
 	v2 "github.com/apache/rocketmq-clients/golang/v5/protocol/v2"
 	"github.com/google/uuid"
 	"go.uber.org/atomic"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type ProcessQueue interface {
@@ -148,6 +146,15 @@ func (dpq *defaultProcessQueue) forwardToDeadLetterQueue0(mv *MessageView, attem
 	requestId := utils.GetRequestID(ctx)
 	status := resp.GetStatus()
 	code := status.GetCode()
+	if code == v2.Code_INVALID_RECEIPT_HANDLE {
+		// The receipt handle has expired, no retry can ever succeed.
+		dpq.consumer.cli.log.Errorf("Failed to forward message to dead letter queue due to the invalid receipt handle, forgive to retry, "+
+			"clientId=%s, consumerGroup=%s, messageId=%s, attempt=%d, mq=%s, endpoints=%v, "+
+			"requestId=%s, status message=[%s]", clientId, consumerGroup, messageId, attempt, dpq.mqstr,
+			endpoints, requestId, status.GetMessage())
+		callback(&ErrRpcStatus{Code: int32(v2.Code_BAD_REQUEST), Message: code.String()})
+		return
+	}
 	// Log failure and retry later.
 	if code != v2.Code_OK {
 		dpq.consumer.cli.log.Errorf("Failed to forward message to dead letter queue, would attempt to re-forward later, "+
@@ -215,6 +222,17 @@ func (dpq *defaultProcessQueue) changeInvisibleDuration(mv *MessageView, duratio
 
 	ctx := context.Background()
 	resp, err := dpq.consumer.changeInvisibleDuration0(ctx, mv, duration)
+	// changeInvisibleDuration0 converts a non-OK status into an error, so a
+	// server-side INVALID_RECEIPT_HANDLE (40013) arrives through err, not
+	// through a response status. Forgive it at once: an expired handle can
+	// never succeed on a retry.
+	if rpcErr, ok := AsErrRpcStatus(err); ok && rpcErr.GetCode() == int32(v2.Code_INVALID_RECEIPT_HANDLE) {
+		dpq.consumer.cli.log.Errorf("Failed to change invisible duration due to the invalid receipt handle, forgive to retry, "+
+			"clientId=%s, consumerGroup=%s, messageId=%s, attempt=%d, mq=%s, endpoints=%v, status message=[%s]",
+			clientId, consumerGroup, messageId, attempt, dpq.mqstr, endpoints, rpcErr.GetMessage())
+		callback(&ErrRpcStatus{Code: int32(v2.Code_BAD_REQUEST), Message: v2.Code_INVALID_RECEIPT_HANDLE.String()})
+		return
+	}
 	if err != nil {
 		dpq.consumer.cli.log.Errorf("Exception raised while changing invisible duration, would retry later, clientId=%s, consumerGroup=%s, messageId=%s, mq=%s, endpoints=%v, err=%w",
 			clientId, consumerGroup, messageId, dpq.mqstr, endpoints, err)
@@ -224,14 +242,6 @@ func (dpq *defaultProcessQueue) changeInvisibleDuration(mv *MessageView, duratio
 	requestId := utils.GetRequestID(ctx)
 	status := resp.GetStatus()
 	code := status.GetCode()
-	if code == v2.Code_INVALID_RECEIPT_HANDLE {
-		dpq.consumer.cli.log.Errorf("Failed to change invisible duration due to the invalid receipt handle, forgive to retry, "+
-			"clientId=%s, consumerGroup=%s, messageId=%s, attempt=%d, mq=%s, endpoints=%v, "+
-			"requestId=%s, status message=[%s]", clientId, consumerGroup, messageId, attempt, dpq.mqstr,
-			endpoints, requestId, status.GetMessage())
-		callback(&ErrRpcStatus{Code: int32(v2.Code_BAD_REQUEST), Message: code.String()})
-		return
-	}
 	// Log failure and retry later.
 	if code != v2.Code_OK {
 		dpq.consumer.cli.log.Errorf("Failed to change invisible duration, would retry later, "+
@@ -441,6 +451,8 @@ func (dpq *defaultProcessQueue) receiveMessageImmediatelyWithAttemptId(attemptId
 	batchSize := dpq.getReceptionBatchSize()
 	longPollingTimeout := dpq.consumer.pcSettings.longPollingTimeout
 	request := dpq.consumer.pushConsumerExtension.WrapReceiveMessageRequest(int(batchSize), dpq.mq, dpq.filterExpression, longPollingTimeout)
+	// The process queue owns the attempt id, so a retry carries the same id the server may already have served.
+	request.AttemptId = &attemptId
 
 	startTime := time.Now()
 	dpq.activityNanoTime.Store(startTime.UnixNano())
@@ -458,23 +470,26 @@ func (dpq *defaultProcessQueue) receiveMessageImmediatelyWithAttemptId(attemptId
 				messageCommons = append(messageCommons, mv.GetMessageCommon())
 			}
 			dpq.consumer.cli.doAfter(MessageHookPoints_RECEIVE, messageCommons, duration, MessageHookPointsStatus_OK)
-			dpq.onReceiveMessageResult(mvs)
+			dpq.onReceiveMessageResult(mvs, request.GetAttemptId())
 		} else {
-			nextAttemptId := ""
-			if status.Code(err) == codes.DeadlineExceeded {
-				nextAttemptId = request.GetAttemptId()
-			}
+			// Keep the attempt id until messages are received, since the server may have
+			// served this attempt even though its response never reached the client.
+			nextAttemptId := request.GetAttemptId()
 			rpcErr, isRpcErr := AsErrRpcStatus(err)
 			isNoNewMessage := isRpcErr && rpcErr.GetCode() == int32(v2.Code_MESSAGE_NOT_FOUND)
+			// An empty long polling result is still a completed reception, so it has
+			// to close the hook opened before the request was sent.
+			hookStatus := MessageHookPointsStatus_OK
 			if isNoNewMessage {
 				dpq.consumer.cli.log.Debugf("No new message, mq=%s, endpoints=%v, clientId=%s",
 					dpq.mqstr, endpoints, clientId)
 			} else {
-				dpq.consumer.cli.doAfter(MessageHookPoints_RECEIVE, make([]*MessageCommon, 0), duration, MessageHookPointsStatus_ERROR)
+				hookStatus = MessageHookPointsStatus_ERROR
 				dpq.consumer.cli.log.Errorf("Exception raised during message reception, mq=%s, endpoints=%v, attemptId=%s, "+
 					"nextAttemptId=%s, clientId=%s, err=%v", dpq.mqstr, endpoints, request.GetAttemptId(), nextAttemptId,
 					clientId, err)
 			}
+			dpq.consumer.cli.doAfter(MessageHookPoints_RECEIVE, make([]*MessageCommon, 0), duration, hookStatus)
 			dpq.onReceiveMessageException(err, nextAttemptId)
 		}
 	}()
@@ -514,15 +529,17 @@ func (dpq *defaultProcessQueue) receiveMessageLater(duration time.Duration, atte
 	})
 }
 
-func (dpq *defaultProcessQueue) onReceiveMessageResult(mvs []*MessageView) {
+func (dpq *defaultProcessQueue) onReceiveMessageResult(mvs []*MessageView, attemptId string) {
 	mvslen := int64(len(mvs))
 	if mvslen != 0 {
 		dpq.cacheMessages(mvs)
 		dpq.receivedMessagesQuantity.Add(mvslen)
 		dpq.consumer.receivedMessagesQuantity.Add(mvslen)
 		dpq.consumer.consumerService.consume(dpq, mvs)
+		dpq.receiveMessage()
+		return
 	}
-	dpq.receiveMessage()
+	dpq.receiveMessageWithAttemptId(attemptId)
 }
 
 func (dpq *defaultProcessQueue) cacheMessages(mvs []*MessageView) {

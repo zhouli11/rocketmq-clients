@@ -24,14 +24,14 @@ use parking_lot::RwLock;
 use prost_types::Timestamp;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 #[double]
 use crate::client::Client;
 use crate::conf::{ClientOption, ProducerOption};
 use crate::error::{ClientError, ErrorKind};
 use crate::model::common::{ClientType, Endpoints, SendReceipt};
-use crate::model::message::{self, MessageTypeAware, MessageView};
+use crate::model::message::{self, MessageType, MessageTypeAware, MessageView};
 use crate::model::transaction::{
     Transaction, TransactionChecker, TransactionImpl, TransactionResolution,
 };
@@ -45,7 +45,8 @@ use crate::pb::{
 use crate::session::RPCClient;
 use crate::util::{
     build_endpoints_by_message_queue, build_producer_settings, handle_response_status,
-    select_message_queue, select_message_queue_by_message_group, HOST_NAME,
+    log_cleanup_after_failed_start, log_ignored_command, select_message_queue,
+    select_message_queue_by_message_group, HOST_NAME,
 };
 
 /// [`Producer`] is the core struct, to which application developers should turn, when publishing messages to RocketMQ proxy.
@@ -137,6 +138,36 @@ impl Producer {
 
     /// Start the producer
     pub async fn start(&mut self) -> Result<(), ClientError> {
+        let client_id = self.client.client_id().to_string();
+        info!(
+            "Begin to start the rocketmq producer, clientId={}",
+            client_id
+        );
+        if let Err(error) = self.start_inner().await {
+            error!(
+                "Failed to start the rocketmq producer, try to shutdown it, clientId={}, error={}",
+                client_id, error
+            );
+            // Reference Java: ProducerImpl#startUp calls shutDown(), so that the scheduler and
+            // the sessions the client started do not keep running.
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            log_cleanup_after_failed_start(
+                self.client.shutdown_ref().await,
+                "producer",
+                &client_id,
+            );
+            return Err(error);
+        }
+        info!(
+            "The rocketmq producer starts successfully, clientId={}",
+            client_id
+        );
+        Ok(())
+    }
+
+    async fn start_inner(&mut self) -> Result<(), ClientError> {
         let (telemetry_command_tx, mut telemetry_command_rx) = mpsc::channel(16);
         let telemetry_command_tx: mpsc::Sender<pb::telemetry_command::Command> =
             telemetry_command_tx;
@@ -156,6 +187,7 @@ impl Producer {
         let rpc_client = self.client.get_session().await?;
         let endpoints = self.client.get_endpoints();
         let producer_option = Arc::clone(&self.option);
+        let client_id = self.client.client_id().to_string();
         tokio::spawn(async move {
             loop {
                 select! {
@@ -163,23 +195,20 @@ impl Producer {
                         if let Some(command) = command {
                             match command {
                                 RecoverOrphanedTransactionCommand(command) => {
-                                    let result = Self::handle_recover_orphaned_transaction_command(
+                                    // Every failure is logged inside, like Java's
+                                    // ProducerImpl#onRecoverOrphanedTransactionCommand.
+                                    let _ = Self::handle_recover_orphaned_transaction_command(
                                             rpc_client.shadow_session(),
                                             command,
                                             &transaction_checker,
-                                            endpoints.clone()).await;
-                                    if let Err(error) = result {
-                                        error!("handle trannsaction command failed: {:?}", error);
-                                    };
+                                            endpoints.clone(),
+                                            &client_id).await;
                                 }
                                 Settings(command) => {
                                     let option = &mut producer_option.write();
-                                    Self::handle_settings_command(command, option);
-                                    info!("handle setting command success.");
+                                    Self::handle_settings_command(command, option, &client_id);
                                 }
-                                _ => {
-                                    warn!("unimplemented command {:?}", command);
-                                }
+                                _ => log_ignored_command(&command, &client_id),
                             }
                         }
                     }
@@ -189,10 +218,6 @@ impl Producer {
                 }
             }
         });
-        info!(
-            "start producer success, client_id: {}",
-            self.client.client_id()
-        );
         Ok(())
     }
 
@@ -201,66 +226,82 @@ impl Producer {
         command: pb::RecoverOrphanedTransactionCommand,
         transaction_checker: &Option<Box<TransactionChecker>>,
         endpoints: Endpoints,
+        client_id: &str,
     ) -> Result<(), ClientError> {
         let transaction_id = command.transaction_id;
-        let message = command.message.clone().ok_or_else(|| {
-            ClientError::new(
-                ErrorKind::InvalidMessage,
-                "no message in command",
-                Self::OPERATION_END_TRANSACTION,
-            )
-        })?;
-        let message_id = message
-            .system_properties
+        let message_id = command
+            .message
             .as_ref()
+            .and_then(|message| message.system_properties.as_ref())
             .map(|props| props.message_id.clone())
-            .ok_or_else(|| {
-                ClientError::new(
-                    ErrorKind::InvalidMessage,
-                    "no message id exists",
-                    Self::OPERATION_END_TRANSACTION,
-                )
-            })?;
-        let topic = message.topic.clone().ok_or_else(|| {
-            ClientError::new(
-                ErrorKind::InvalidMessage,
-                "no topic exists in message",
-                Self::OPERATION_END_TRANSACTION,
-            )
-        })?;
-        if let Some(transaction_checker) = transaction_checker {
-            let resolution = transaction_checker(
-                transaction_id.clone(),
-                MessageView::from_pb_message(message, endpoints).ok_or(ClientError::new(
-                    ErrorKind::InvalidMessage,
-                    "error parsing from pb",
-                    Self::OPERATION_END_TRANSACTION,
-                ))?,
+            .unwrap_or_default();
+        let Some(transaction_checker) = transaction_checker else {
+            error!(
+                "No transaction checker registered, ignore it, messageId={}, transactionId={}, endpoints={}, clientId={}",
+                message_id, transaction_id, endpoints.endpoint_url(), client_id
             );
+            return Err(ClientError::new(
+                ErrorKind::Config,
+                "failed to get transaction checker",
+                Self::OPERATION_END_TRANSACTION,
+            ));
+        };
+        let decoded = command.message.and_then(|message| {
+            let topic = message.topic.clone()?;
+            message.system_properties.as_ref()?;
+            let view = MessageView::from_pb_message(message, endpoints.clone())?;
+            Some((topic, view))
+        });
+        let Some((topic, message_view)) = decoded else {
+            error!(
+                "[Bug] Failed to decode message during orphaned transaction message recovery, messageId={}, transactionId={}, endpoints={}, clientId={}",
+                message_id, transaction_id, endpoints.endpoint_url(), client_id
+            );
+            return Err(ClientError::new(
+                ErrorKind::InvalidMessage,
+                "error parsing from pb",
+                Self::OPERATION_END_TRANSACTION,
+            ));
+        };
+        let resolution = transaction_checker(transaction_id.clone(), message_view);
+        let result = async {
             let response = rpc_client
                 .end_transaction(EndTransactionRequest {
                     topic: Some(topic),
-                    message_id,
-                    transaction_id,
+                    message_id: message_id.clone(),
+                    transaction_id: transaction_id.clone(),
                     resolution: resolution as i32,
                     source: TransactionSource::SourceServerCheck as i32,
                     trace_context: "".to_string(),
                 })
                 .await?;
             handle_response_status(response.status, Self::OPERATION_END_TRANSACTION)
-        } else {
-            Err(ClientError::new(
-                ErrorKind::Config,
-                "failed to get transaction checker",
-                Self::OPERATION_END_TRANSACTION,
-            ))
         }
+        .await;
+        if let Err(error) = &result {
+            error!(
+                "Exception raised while ending the transaction, messageId={}, transactionId={}, endpoints={}, clientId={}, error={}",
+                message_id, transaction_id, endpoints.endpoint_url(), client_id, error
+            );
+        }
+        result
     }
 
-    fn handle_settings_command(settings: pb::Settings, option: &mut ProducerOption) {
-        if let Some(PubSub::Publishing(publishing)) = settings.pub_sub {
-            option.set_validate_message_type(publishing.validate_message_type);
-        };
+    fn handle_settings_command(
+        settings: pb::Settings,
+        option: &mut ProducerOption,
+        client_id: &str,
+    ) {
+        match settings.pub_sub {
+            Some(PubSub::Publishing(publishing)) => {
+                option.set_validate_message_type(publishing.validate_message_type);
+            }
+            // Reference Java: PublishingSettings#sync.
+            pub_sub => error!(
+                "[Bug] Issued settings not match with the client type, clientId={}, pubSubCase={:?}, clientType=PRODUCER",
+                client_id, pub_sub
+            ),
+        }
     }
 
     async fn transform_messages_to_protobuf(
@@ -401,11 +442,23 @@ impl Producer {
     ///
     /// * `message` - the message to send
     pub async fn send(&self, message: impl message::Message) -> Result<SendReceipt, ClientError> {
-        let results = self.batch_send(vec![message]).await?;
-        Ok(results[0].clone())
+        let mut receipts = self.batch_send(vec![message]).await?;
+        // batch_send guarantees one receipt per sent message.
+        Ok(receipts.remove(0))
     }
 
     /// Send a batch of messages
+    ///
+    /// All messages must have the same topic (and the same message group, if any).
+    ///
+    /// The server does not guarantee one send receipt per message for a batch: a proxy may store
+    /// the batch as a whole and return a single receipt for it. The returned receipts always
+    /// match the sent messages one to one; if the server returns a different number of receipts,
+    /// this method fails with [`ErrorKind::Server`] (the messages may have been stored anyway).
+    /// Lite messages are not supported in a batch of more than one message and are rejected
+    /// with [`ErrorKind::InvalidMessage`] before sending.
+    ///
+    /// Prefer sending messages one by one with [`Producer::send`].
     ///
     /// # Arguments
     ///
@@ -418,6 +471,17 @@ impl Producer {
             .iter()
             .map(|message| message.get_message_type())
             .collect::<Vec<_>>();
+
+        // The server only dispatches a lite message to its lite topic when it is sent alone: a
+        // batch is stored as a whole, its messages are reported as sent but never delivered to
+        // lite consumers.
+        if message_types.len() > 1 && message_types.contains(&MessageType::LITE) {
+            return Err(ClientError::new(
+                ErrorKind::InvalidMessage,
+                "lite messages do not support batch sending, send them one by one",
+                Self::OPERATION_SEND_MESSAGE,
+            ));
+        }
 
         let (topic, message_group, mut pb_messages) =
             self.transform_messages_to_protobuf(messages).await?;
@@ -453,7 +517,43 @@ impl Producer {
             message.system_properties.as_mut().unwrap().queue_id = message_queue.id;
         }
 
-        self.client.send_message(&endpoints, pb_messages).await
+        let message_count = pb_messages.len();
+        let message_ids: Vec<String> = pb_messages
+            .iter()
+            .filter_map(|message| message.system_properties.as_ref())
+            .map(|props| props.message_id.clone())
+            .collect();
+        let receipts = match self.client.send_message(&endpoints, pb_messages).await {
+            Ok(receipts) => receipts,
+            Err(error) => {
+                // Reference Java: ProducerImpl#send0. This client does not retry, so the
+                // first attempt is the last one.
+                error!(
+                    "Failed to send message(s) finally, run out of attempt times, maxAttempts=1, attempt=1, topic={}, messageId(s)={:?}, endpoints={}, clientId={}, error={}",
+                    topic,
+                    message_ids,
+                    endpoints.endpoint_url(),
+                    self.client.client_id(),
+                    error
+                );
+                return Err(error);
+            }
+        };
+        // Reference Java: ProducerImpl#send0 fails the send when the receipt quantity differs
+        // from the message quantity.
+        if receipts.len() != message_count {
+            return Err(ClientError::new(
+                ErrorKind::Server,
+                format!(
+                    "received {} send receipt(s) for {} sent message(s)",
+                    receipts.len(),
+                    message_count
+                )
+                .as_str(),
+                Self::OPERATION_SEND_MESSAGE,
+            ));
+        }
+        Ok(receipts)
     }
 
     async fn validate_message_type(&self) -> bool {
@@ -490,10 +590,20 @@ impl Producer {
     }
 
     pub async fn shutdown(mut self) -> Result<(), ClientError> {
+        let client_id = self.client.client_id().to_string();
+        info!(
+            "Begin to shutdown the rocketmq producer, clientId={}",
+            client_id
+        );
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        self.client.shutdown().await
+        self.client.shutdown().await?;
+        info!(
+            "Shutdown the rocketmq producer successfully, clientId={}",
+            client_id
+        );
+        Ok(())
     }
 
     /// Recall a scheduled/delayed message before it is delivered.
@@ -595,7 +705,7 @@ mod tests {
 
     use crate::error::ErrorKind;
     use crate::model::common::Route;
-    use crate::model::message::{MessageBuilder, MessageImpl, MessageType};
+    use crate::model::message::{MessageBuilder, MessageImpl};
     use crate::model::transaction::TransactionResolution;
     use crate::pb::{Broker, Code, EndTransactionResponse, MessageQueue, Status};
     use crate::session::MockRPCClient;
@@ -652,6 +762,164 @@ mod tests {
         Producer::new(producer_option, ClientOption::default())?
             .start()
             .await?;
+        Ok(())
+    }
+
+    /// Reference Java: `ProducerImpl#startUp` shuts the producer down when the startup fails,
+    /// so that the scheduler and the sessions started by the client do not leak.
+    #[tokio::test]
+    async fn producer_start_failure_shuts_down_client() {
+        let (logs, _guard) = crate::util::test_log::capture();
+
+        // The mocked `Client::new` is only needed while constructing, so the lock is
+        // released before the first await.
+        let mut producer = {
+            let _m = crate::client::tests::MTX.lock();
+            let ctx = Client::new_context();
+            ctx.expect().return_once(|_, _| {
+                let mut client = Client::default();
+                client.expect_start().times(1).returning(|_| Ok(()));
+                client.expect_topic_route().times(1).returning(|_, _| {
+                    Err(ClientError::new(
+                        ErrorKind::Server,
+                        "topic not found",
+                        "client.query_route",
+                    ))
+                });
+                client.expect_shutdown_ref().times(1).returning(|| Ok(()));
+                client
+                    .expect_client_id()
+                    .return_const("fake_id".to_string());
+                Ok(client)
+            });
+            let mut producer_option = ProducerOption::default();
+            producer_option.set_topics(vec!["test_topic".to_string()]);
+            Producer::new(producer_option, ClientOption::default()).unwrap()
+        };
+
+        assert!(producer.start().await.is_err());
+        assert!(producer.shutdown_tx.is_none());
+        assert!(logs.contains(
+            "ERROR",
+            "Failed to start the rocketmq producer, try to shutdown it, clientId=fake_id"
+        ));
+    }
+
+    /// A start that failed before the client was started has nothing to clean up: the
+    /// `ClientIsNotRunning` of the cleanup is not a failure worth reporting.
+    #[tokio::test]
+    async fn producer_start_failure_before_client_start_tolerates_cleanup() {
+        let (logs, _guard) = crate::util::test_log::capture();
+
+        // The mocked `Client::new` is only needed while constructing, so the lock is
+        // released before the first await.
+        let _m = crate::client::tests::MTX.lock();
+        let ctx = Client::new_context();
+        ctx.expect().return_once(|_, _| {
+            let mut client = Client::default();
+            client.expect_start().times(1).returning(|_| {
+                Err(ClientError::new(
+                    ErrorKind::Connect,
+                    "failed to connect",
+                    "client.start",
+                ))
+            });
+            client.expect_shutdown_ref().times(1).returning(|| {
+                Err(ClientError::new(
+                    ErrorKind::ClientIsNotRunning,
+                    "client is not started",
+                    "client.shutdown",
+                ))
+            });
+            client
+                .expect_client_id()
+                .return_const("fake_id".to_string());
+            Ok(client)
+        });
+        let mut producer =
+            Producer::new(ProducerOption::default(), ClientOption::default()).unwrap();
+        drop(ctx);
+        drop(_m);
+
+        let error = producer.start().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Connect);
+        assert!(!logs.contains("ERROR", "after a failed start"));
+    }
+
+    /// The server pushes the settings on every periodic sync, so applying them must not log at
+    /// `INFO`: Java's `ClientImpl#onSettingsCommand` logs nothing either. Commands the producer
+    /// does not handle are reported like Java's `ClientImpl` does.
+    #[tokio::test]
+    async fn producer_telemetry_command_logs_align_with_java() -> Result<(), ClientError> {
+        let _m = crate::client::tests::MTX.lock();
+        let (logs, _guard) = crate::util::test_log::capture();
+
+        let (command_tx_holder, command_tx_receiver) = std::sync::mpsc::channel();
+        let ctx = Client::new_context();
+        ctx.expect().return_once(move |_, _| {
+            let mut client = Client::default();
+            client.expect_start().return_once(move |tx| {
+                command_tx_holder.send(tx).unwrap();
+                Ok(())
+            });
+            client
+                .expect_client_id()
+                .return_const("fake_id".to_string());
+            client
+                .expect_get_session()
+                .return_once(|| Ok(Session::default()));
+            client
+                .expect_get_endpoints()
+                .return_once(|| Endpoints::from_url("foobar.com:8080").unwrap());
+            Ok(client)
+        });
+        let mut producer = Producer::new(ProducerOption::default(), ClientOption::default())?;
+        // The mocked `Client::new` is only needed while constructing.
+        drop(ctx);
+        drop(_m);
+        producer.start().await?;
+        assert!(logs.contains(
+            "INFO",
+            "Begin to start the rocketmq producer, clientId=fake_id"
+        ));
+        assert!(logs.contains(
+            "INFO",
+            "The rocketmq producer starts successfully, clientId=fake_id"
+        ));
+
+        let command_tx = command_tx_receiver.recv().unwrap();
+        command_tx
+            .send(Settings(pb::Settings {
+                pub_sub: Some(PubSub::Publishing(pb::Publishing::default())),
+                ..pb::Settings::default()
+            }))
+            .await
+            .unwrap();
+        command_tx
+            .send(Settings(pb::Settings::default()))
+            .await
+            .unwrap();
+        command_tx
+            .send(pb::telemetry_command::Command::VerifyMessageCommand(
+                pb::VerifyMessageCommand::default(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(logs.contains(
+            "ERROR",
+            "[Bug] Issued settings not match with the client type, clientId=fake_id"
+        ));
+
+        assert!(
+            !logs.contains("INFO", "setting"),
+            "applying settings must not log at INFO"
+        );
+        assert!(logs.contains(
+            "WARN",
+            "Ignore verify message command from remote, which is not expected, clientId=fake_id"
+        ));
         Ok(())
     }
 
@@ -915,8 +1183,322 @@ mod tests {
             },
             &Some(Box::new(|_, _| TransactionResolution::COMMIT)),
             Endpoints::from_url("localhost:8081").unwrap(),
+            "fake_id",
         )
         .await;
         assert!(result.is_ok())
+    }
+
+    /// Reference Java: `ProducerImpl#onRecoverOrphanedTransactionCommand` logs each failure.
+    #[tokio::test]
+    async fn recover_orphaned_transaction_logs_failures_like_java() {
+        let (logs, _guard) = crate::util::test_log::capture();
+        let command = || pb::RecoverOrphanedTransactionCommand {
+            message: Some(pb::Message {
+                topic: Some(Resource::default()),
+                user_properties: Default::default(),
+                system_properties: Some(SystemProperties {
+                    message_id: "msg_id".to_string(),
+                    ..SystemProperties::default()
+                }),
+                body: vec![],
+            }),
+            transaction_id: "tx_id".to_string(),
+        };
+        let endpoints = Endpoints::from_url("localhost:8081").unwrap();
+
+        let result = Producer::handle_recover_orphaned_transaction_command(
+            MockRPCClient::new(),
+            command(),
+            &None,
+            endpoints.clone(),
+            "fake_id",
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(logs.contains(
+            "ERROR",
+            "No transaction checker registered, ignore it, messageId=msg_id, transactionId=tx_id, endpoints=localhost:8081, clientId=fake_id"
+        ));
+
+        let mut mock = MockRPCClient::new();
+        mock.expect_end_transaction().return_once(|_| {
+            Box::pin(futures::future::ready(Ok(EndTransactionResponse {
+                status: Some(Status {
+                    code: Code::InternalServerError as i32,
+                    message: "boom".to_string(),
+                }),
+            })))
+        });
+        let result = Producer::handle_recover_orphaned_transaction_command(
+            mock,
+            command(),
+            &Some(Box::new(|_, _| TransactionResolution::COMMIT)),
+            endpoints,
+            "fake_id",
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(logs.contains(
+            "ERROR",
+            "Exception raised while ending the transaction, messageId=msg_id, transactionId=tx_id, endpoints=localhost:8081, clientId=fake_id"
+        ));
+    }
+
+    fn new_route_accepting(message_type: MessageType) -> Arc<Route> {
+        Arc::new(Route {
+            index: Default::default(),
+            queue: vec![MessageQueue {
+                topic: Some(Resource {
+                    name: "test_topic".to_string(),
+                    resource_namespace: "".to_string(),
+                }),
+                id: 0,
+                permission: 0,
+                broker: Some(Broker {
+                    name: "".to_string(),
+                    id: 0,
+                    endpoints: Some(pb::Endpoints {
+                        scheme: 0,
+                        addresses: vec![],
+                    }),
+                }),
+                accept_message_types: vec![message_type as i32],
+            }],
+        })
+    }
+
+    fn new_message_impl(lite_topic: Option<&str>) -> MessageImpl {
+        MessageImpl {
+            message_id: "message_id".to_string(),
+            topic: "test_topic".to_string(),
+            body: Some(b"body".to_vec()),
+            tag: None,
+            keys: None,
+            properties: None,
+            message_group: None,
+            delivery_timestamp: None,
+            transaction_enabled: false,
+            message_type: if lite_topic.is_some() {
+                MessageType::LITE
+            } else {
+                MessageType::NORMAL
+            },
+            priority: None,
+            lite_topic: lite_topic.map(str::to_string),
+        }
+    }
+
+    fn new_lite_message(lite_topic: &str) -> MessageImpl {
+        new_message_impl(Some(lite_topic))
+    }
+
+    #[tokio::test]
+    async fn producer_batch_send_rejects_lite_messages() {
+        // No expectation is set on the mocked client: the batch must be rejected before any
+        // route lookup or SendMessage RPC.
+        let producer = new_producer_for_test();
+
+        let same_lite_topic = vec![
+            new_lite_message("lite_topic"),
+            new_lite_message("lite_topic"),
+            new_lite_message("lite_topic"),
+        ];
+        let different_lite_topics = vec![
+            new_lite_message("lite_topic_0"),
+            new_lite_message("lite_topic_1"),
+            new_lite_message("lite_topic_2"),
+        ];
+        let lite_and_normal = vec![new_lite_message("lite_topic"), new_message_impl(None)];
+
+        for messages in [same_lite_topic, different_lite_topics, lite_and_normal] {
+            let err = producer.batch_send(messages).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidMessage);
+            assert_eq!(err.operation, Producer::OPERATION_SEND_MESSAGE);
+            assert!(
+                err.message
+                    .contains("lite messages do not support batch sending"),
+                "unexpected error message: {}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_send_single_lite_message() -> Result<(), ClientError> {
+        let mut producer = new_producer_for_test();
+        producer
+            .client
+            .expect_topic_route()
+            .returning(|_, _| Ok(new_route_accepting(MessageType::LITE)));
+        producer
+            .client
+            .expect_send_message()
+            .times(1)
+            .returning(|_, messages| {
+                assert_eq!(messages.len(), 1);
+                let system_properties = messages[0].system_properties.as_ref().unwrap();
+                assert_eq!(system_properties.lite_topic.as_deref(), Some("lite_topic"));
+                Ok(vec![SendReceipt::from_pb_send_result(
+                    &pb::SendResultEntry {
+                        message_id: "message_id".to_string(),
+                        ..pb::SendResultEntry::default()
+                    },
+                )])
+            });
+
+        let receipt = producer.send(new_lite_message("lite_topic")).await?;
+        assert_eq!(receipt.message_id(), "message_id");
+        Ok(())
+    }
+
+    /// Reference Java: `ProducerImpl#send0` logs a send that failed for good.
+    #[tokio::test]
+    async fn producer_send_failure_is_logged_like_java() {
+        let (logs, _guard) = crate::util::test_log::capture();
+        let mut producer = new_producer_for_test();
+        producer
+            .client
+            .expect_topic_route()
+            .returning(|_, _| Ok(new_route_accepting(MessageType::NORMAL)));
+        producer
+            .client
+            .expect_client_id()
+            .return_const("fake_id".to_string());
+        producer.client.expect_send_message().returning(|_, _| {
+            Err(ClientError::new(
+                ErrorKind::Server,
+                "server return an error",
+                "client.send_message",
+            ))
+        });
+
+        let result = producer
+            .send(
+                MessageBuilder::builder()
+                    .set_topic("test_topic")
+                    .set_body(b"body".to_vec())
+                    .build()
+                    .unwrap(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(logs.contains(
+            "ERROR",
+            "Failed to send message(s) finally, run out of attempt times, maxAttempts=1, attempt=1, topic=test_topic"
+        ));
+        assert!(logs.contains("ERROR", "clientId=fake_id"));
+    }
+
+    #[tokio::test]
+    async fn producer_send_fails_when_receipt_quantity_mismatches() {
+        let mut producer = new_producer_for_test();
+        producer
+            .client
+            .expect_topic_route()
+            .returning(|_, _| Ok(new_route_accepting(MessageType::NORMAL)));
+        producer
+            .client
+            .expect_send_message()
+            .returning(|_, _| Ok(vec![]));
+
+        let err = producer
+            .send(
+                MessageBuilder::builder()
+                    .set_topic("test_topic")
+                    .set_body(b"body".to_vec())
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Server);
+        assert_eq!(err.operation, Producer::OPERATION_SEND_MESSAGE);
+        assert!(
+            err.message
+                .contains("received 0 send receipt(s) for 1 sent message(s)"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn producer_batch_send_fails_when_receipt_quantity_mismatches() {
+        let mut producer = new_producer_for_test();
+        producer
+            .client
+            .expect_topic_route()
+            .returning(|_, _| Ok(new_route_accepting(MessageType::NORMAL)));
+        // What a proxy returns for a batch: a single entry whose message_id joins the ids of all
+        // messages.
+        producer
+            .client
+            .expect_send_message()
+            .times(1)
+            .returning(|_, messages| {
+                assert_eq!(messages.len(), 3);
+                Ok(vec![SendReceipt::from_pb_send_result(
+                    &pb::SendResultEntry {
+                        message_id: "id_0,id_1,id_2".to_string(),
+                        ..pb::SendResultEntry::default()
+                    },
+                )])
+            });
+
+        let result = producer
+            .batch_send(vec![
+                new_message_impl(None),
+                new_message_impl(None),
+                new_message_impl(None),
+            ])
+            .await;
+        let err = match result {
+            Ok(receipts) => panic!(
+                "expected an error, got receipts {:?}",
+                receipts
+                    .iter()
+                    .map(|receipt| receipt.message_id().to_string())
+                    .collect::<Vec<_>>()
+            ),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ErrorKind::Server);
+        assert_eq!(err.operation, Producer::OPERATION_SEND_MESSAGE);
+        assert!(
+            err.message
+                .contains("received 1 send receipt(s) for 3 sent message(s)"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn producer_batch_send_returns_one_receipt_per_message() -> Result<(), ClientError> {
+        let mut producer = new_producer_for_test();
+        producer
+            .client
+            .expect_topic_route()
+            .returning(|_, _| Ok(new_route_accepting(MessageType::NORMAL)));
+        producer
+            .client
+            .expect_send_message()
+            .times(1)
+            .returning(|_, messages| {
+                Ok((0..messages.len())
+                    .map(|i| {
+                        SendReceipt::from_pb_send_result(&pb::SendResultEntry {
+                            message_id: format!("id_{}", i),
+                            ..pb::SendResultEntry::default()
+                        })
+                    })
+                    .collect())
+            });
+
+        let receipts = producer
+            .batch_send(vec![new_message_impl(None), new_message_impl(None)])
+            .await?;
+        let message_ids: Vec<&str> = receipts.iter().map(|r| r.message_id()).collect();
+        assert_eq!(message_ids, vec!["id_0", "id_1"]);
+        Ok(())
     }
 }

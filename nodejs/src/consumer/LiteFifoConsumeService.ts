@@ -16,6 +16,7 @@
  */
 
 import { MessageView } from '../message';
+import { MessageInterceptor } from '../hook';
 import { ConsumeResultSuspend } from './ConsumeResult';
 import { FifoConsumeService } from './FifoConsumeService';
 import { MessageListener } from './MessageListener';
@@ -37,9 +38,12 @@ import { ILogger, getDefaultLogger } from '../client/Logger';
 export class LiteFifoConsumeService extends FifoConsumeService {
   readonly #logger: ILogger;
 
-  constructor(clientId: string, messageListener: MessageListener, enableFifoConsumeAccelerator?: boolean) {
-    super(clientId, messageListener, enableFifoConsumeAccelerator);
-    this.#logger = getDefaultLogger();
+  constructor(clientId: string, messageListener: MessageListener, enableFifoConsumeAccelerator?: boolean,
+    messageInterceptor?: MessageInterceptor, consumerGroup?: string, logger?: ILogger,
+    consumptionThreadCount?: number) {
+    super(clientId, messageListener, enableFifoConsumeAccelerator, messageInterceptor, consumerGroup, logger,
+      consumptionThreadCount);
+    this.#logger = logger ?? getDefaultLogger();
   }
 
   /**
@@ -59,6 +63,11 @@ export class LiteFifoConsumeService extends FifoConsumeService {
       return Promise.resolve();
     }
 
+    if (this.aborted) {
+      // No further business callback may run, so leave the rest of the chain for server redelivery.
+      return Promise.resolve();
+    }
+
     const next = this.getNextValidMessage(pq, messageViews, startIndex);
     if (!next) {
       return Promise.resolve();
@@ -71,7 +80,9 @@ export class LiteFifoConsumeService extends FifoConsumeService {
         return result;
       })
       .then(async result => {
-        if (result instanceof ConsumeResultSuspend) {
+        // Once aborted, the messages this batch would suspend never had their business callback started,
+        // so they must not be settled; leave them for server redelivery instead.
+        if (result instanceof ConsumeResultSuspend && !this.aborted) {
           const currentLiteTopic = messageView.liteTopic ?? '';
           const continuation: MessageView[] = [];
           const suspendTasks: Array<Promise<void>> = [];

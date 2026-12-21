@@ -16,6 +16,7 @@
  */
 
 import { MessageView } from '../message';
+import { MessageInterceptor } from '../hook';
 import { ConsumeService } from './ConsumeService';
 import { MessageListener } from './MessageListener';
 import type { ProcessQueue } from './ProcessQueue';
@@ -31,9 +32,11 @@ import { ILogger, getDefaultLogger } from '../client/Logger';
 export class LiteStandardConsumeService extends ConsumeService {
   readonly #logger: ILogger;
 
-  constructor(clientId: string, messageListener: MessageListener) {
-    super(clientId, messageListener);
-    this.#logger = getDefaultLogger();
+  constructor(clientId: string, messageListener: MessageListener,
+    messageInterceptor?: MessageInterceptor, consumerGroup?: string, logger?: ILogger,
+    consumptionThreadCount?: number) {
+    super(clientId, messageListener, messageInterceptor, consumerGroup, consumptionThreadCount);
+    this.#logger = logger ?? getDefaultLogger();
   }
 
   consume(pq: ProcessQueue, messageViews: MessageView[]): void {

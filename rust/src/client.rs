@@ -22,7 +22,7 @@ use std::{collections::HashMap, sync::atomic::AtomicUsize, sync::Arc};
 use mockall::automock;
 use mockall_double::double;
 use once_cell::sync::Lazy;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use prost_types::Duration;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
@@ -42,10 +42,13 @@ use crate::pb::{
     RecallMessageResponse, ReceiveMessageRequest, Resource, SendMessageRequest, Status,
     TelemetryCommand,
 };
-use crate::session::RPCClient;
 #[double]
 use crate::session::Session;
-use crate::util::{handle_receive_message_status, handle_response_status, select_message_queue};
+use crate::session::{RPCClient, SharedLongPollingTimeout};
+use crate::util::{
+    build_ack_message_entry, handle_receive_message_status, handle_response_status,
+    select_message_queue, SDK_VERSION,
+};
 
 #[derive(Debug)]
 pub(crate) struct Client {
@@ -57,6 +60,10 @@ pub(crate) struct Client {
     settings: TelemetryCommand,
     telemetry_command_tx: Option<mpsc::Sender<pb::telemetry_command::Command>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// Long-polling timeout, shared with every session so that a server-pushed settings
+    /// update takes effect on the receive deadline and request body without recreating
+    /// anything.
+    long_polling_timeout: SharedLongPollingTimeout,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +71,8 @@ pub(crate) struct TopicRouteManager {
     route_table: Arc<Mutex<HashMap<String /* topic */, RouteStatus>>>,
     access_endpoints: Endpoints,
     namespace: String,
+    /// Only used in the logs.
+    client_id: String,
 }
 
 static CLIENT_ID_SEQUENCE: Lazy<AtomicUsize> = Lazy::new(|| AtomicUsize::new(0));
@@ -78,6 +87,113 @@ const OPERATION_SEND_MESSAGE: &str = "client.send_message";
 const OPERATION_RECEIVE_MESSAGE: &str = "client.receive_message";
 const OPERATION_ACK_MESSAGE: &str = "client.ack_message";
 
+/// Maximum duration a session may stay idle before it is dropped from the session map.
+///
+/// A session is re-created on demand, so reaping idle ones only costs a re-connect for
+/// endpoints that are used again. Mirrors `ClientManagerImpl#RPC_CLIENT_MAX_IDLE_DURATION`
+/// of the Java client.
+const SESSION_MAX_IDLE_DURATION: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Interval of the housekeeping task that drops dead and idle sessions.
+///
+/// It is deliberately shorter than the settings/heartbeat intervals so that a dead endpoint
+/// is removed before the next report cycle tries to use it again.
+const SESSION_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Period between heartbeats. Kept in line with the Java client
+/// (`ClientImpl#HEART_BEAT_PERIOD`).
+const HEART_BEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Number of consecutive heartbeat transport failures before the session is evicted.
+/// Kept in line with the Java client (`ClientImpl#HEART_BEAT_FAILURE_THRESHOLD`), which
+/// tolerates a transient blip instead of tearing the connection down at the first failure.
+const HEART_BEAT_FAILURE_THRESHOLD: u32 = 2;
+
+/// Initial delay before the first reconnect attempt after the telemetry stream was
+/// observed dead. Kept in line with the Java client
+/// (`ClientSessionImpl#REQUEST_OBSERVER_RENEW_BACKOFF_DELAY`).
+const RECONNECT_BACKOFF_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Upper bound of the delay between reconnect attempts. The delay doubles on every
+/// failure, so a permanently offline endpoint is probed at most every 30s instead of being
+/// hammered once a second, while a peer that comes back is still picked up quickly.
+const RECONNECT_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Number of reconnect attempts after a stream-close notification before giving up on the
+/// peer (about two minutes in total with the doubling back-off). After that the endpoint is
+/// considered gone for now: recovery is left to the periodic stream check, the heartbeat
+/// and the next business traffic, so a permanently offline endpoint is not probed forever.
+const RECONNECT_MAX_ATTEMPTS: u32 = 8;
+
+/// Initial delay and period of the settings sync. Kept in line with the Java client
+/// (`ClientManagerImpl#SYNC_SETTINGS_DELAY` / `SYNC_SETTINGS_PERIOD`).
+///
+/// The server answers every sync with a `Settings` command on each session, so syncing more
+/// often only adds traffic and log lines: a change pushed by the server reaches the client
+/// through the telemetry stream anyway.
+const SYNC_SETTINGS_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const SYNC_SETTINGS_PERIOD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Period of the check that rebuilds broken telemetry streams.
+///
+/// It used to be a side effect of the 30s settings sync. The Java client does not need it,
+/// because `ClientSessionImpl#renewRequestObserver` keeps retrying every second until the
+/// stream is back. The reconnect loop here gives up after [`RECONNECT_MAX_ATTEMPTS`], so this
+/// check keeps an endpoint recoverable after that, without pushing settings to the healthy
+/// sessions.
+const STREAM_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Initial delay and period of the statistics log. Kept in line with the Java client
+/// (`ClientManagerImpl#LOG_STATS_INITIAL_DELAY` / `LOG_STATS_PERIOD`).
+const LOG_STATS_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const LOG_STATS_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Status code carried by an error built by `handle_response_status`, for the logs.
+fn status_code(error: &ClientError) -> String {
+    context_value(error, "code")
+}
+
+/// Status message carried by an error built by `handle_response_status`, for the logs.
+fn status_message(error: &ClientError) -> String {
+    context_value(error, "message")
+}
+
+fn context_value(error: &ClientError, key: &str) -> String {
+    error
+        .context()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| error.message().to_string())
+}
+
+/// Log a successful heartbeat with the wording of Java's `ClientImpl#doHeartbeat`.
+///
+/// Deliberately at DEBUG where Java uses INFO: one line per session every 10s carries nothing
+/// a user needs, and failures are still logged at WARN.
+fn log_heartbeat_success(endpoints: &str, client_id: &str) {
+    debug!(
+        "Send heartbeat successfully, endpoints={}, clientId={}",
+        endpoints, client_id
+    );
+}
+
+/// Same content as Java's `Utilities#getOsDescription`: the OS name and version.
+fn os_description() -> String {
+    let info = os_info::get();
+    format!("{} {}", info.os_type(), info.version())
+}
+
+/// Interval of the periodic topic-route sync.
+///
+/// Deliberately shorter than the 30s the Java client uses: when a broker endpoint drifts
+/// (failover, migration), the client keeps sending to the stale, dead endpoints until the
+/// route data is refreshed, and this timer — not the telemetry reconnect — decides how long
+/// that window lasts. 10s halves-to-thirds the measured 13-29s interruption of the 30s
+/// variant (#1404). An unchanged route is only logged at DEBUG, so the shorter period does
+/// not add INFO lines.
+const ROUTE_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[automock]
 impl Client {
     pub(crate) fn new(
@@ -87,9 +203,14 @@ impl Client {
         let id = Self::generate_client_id();
         let endpoints = Endpoints::from_url(option.access_url())
             .map_err(|e| e.with_operation(OPERATION_CLIENT_NEW))?;
-        let session_manager = SessionManager::new(id.clone(), &option);
-        let route_manager =
-            TopicRouteManager::new(option.get_namespace().to_string(), endpoints.clone());
+        let long_polling_timeout = Arc::new(RwLock::new(*option.long_polling_timeout()));
+        let session_manager =
+            SessionManager::new(id.clone(), &option, Arc::clone(&long_polling_timeout));
+        let route_manager = TopicRouteManager::new(
+            option.get_namespace().to_string(),
+            endpoints.clone(),
+            id.clone(),
+        );
         Ok(Client {
             option,
             session_manager: Arc::new(session_manager),
@@ -99,6 +220,7 @@ impl Client {
             settings,
             telemetry_command_tx: None,
             shutdown_tx: None,
+            long_polling_timeout,
         })
     }
 
@@ -138,32 +260,44 @@ impl Client {
     /// // Both clients share the same SessionManager and telemetry session
     /// ```
     pub(crate) fn clone_for_lite_consumer(&self) -> Self {
-        // Update client type to LitePushConsumer
-        let mut new_option = self.option.clone();
-        new_option.client_type = ClientType::LitePushConsumer;
+        // FIFO is enabled for LitePushConsumer to keep the message order of a lite topic.
+        self.clone_for_lite(
+            ClientType::LitePushConsumer,
+            pb::ClientType::LitePushConsumer,
+            true,
+        )
+    }
 
-        // Create new settings with LitePushConsumer type and FIFO enabled
+    /// Same as [`Client::clone_for_lite_consumer`] but for `LiteSimpleConsumer`.
+    pub(crate) fn clone_for_lite_simple_consumer(&self) -> Self {
+        self.clone_for_lite(
+            ClientType::LiteSimpleConsumer,
+            pb::ClientType::LiteSimpleConsumer,
+            false,
+        )
+    }
+
+    fn clone_for_lite(
+        &self,
+        client_type: ClientType,
+        pb_client_type: pb::ClientType,
+        fifo: bool,
+    ) -> Self {
+        let mut new_option = self.option.clone();
+        new_option.client_type = client_type;
+
         let mut new_settings = self.settings.clone();
         if let Some(Command::Settings(ref mut settings)) = &mut new_settings.command {
-            // Set client type to LitePushConsumer
-            settings.client_type = Some(pb::ClientType::LitePushConsumer as i32);
-
-            // Ensure FIFO is enabled for LitePushConsumer
-            // This is critical for maintaining message order in lite mode
+            settings.client_type = Some(pb_client_type as i32);
             if let Some(pb::settings::PubSub::Subscription(ref mut sub)) = settings.pub_sub {
-                sub.fifo = Some(true);
+                sub.fifo = Some(fifo);
             }
         }
 
-        // Share the same SessionManager via Arc::clone
-        // This is the KEY feature that enables true Lite mode:
-        // - Both clients use the same telemetry session
-        // - No duplicate connections to the server
-        // - Shared state management
+        // Share the same SessionManager via Arc::clone so that both clients reuse the same
+        // telemetry session.
         let session_manager = Arc::clone(&self.session_manager);
 
-        // Create the lightweight clone
-        // Note: shutdown_tx is set to None to avoid duplicate shutdown signals
         Self {
             option: new_option,
             session_manager,
@@ -173,6 +307,7 @@ impl Client {
             settings: new_settings,
             telemetry_command_tx: None, // Will be set during start()
             shutdown_tx: None,          // Intentionally None to avoid duplicate shutdown
+            long_polling_timeout: Arc::clone(&self.long_polling_timeout),
         }
     }
 
@@ -186,34 +321,71 @@ impl Client {
         let namespace = self.option.namespace.to_string();
         let client_type = self.option.client_type.clone();
 
+        info!("Begin to start the rocketmq client, clientId={}", self.id);
+        info!("Begin to start the client manager, clientId={}", self.id);
+
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         self.shutdown_tx = Some(shutdown_tx);
 
-        self.telemetry_command_tx = Some(telemetry_command_tx);
+        self.telemetry_command_tx = Some(telemetry_command_tx.clone());
 
-        let mut rpc_client = self
-            .get_session()
-            .await
-            .map_err(|error| error.with_operation(OPERATION_CLIENT_START))?;
+        // Channel the sessions notify through when the server closes a telemetry stream.
+        // Registered before the first session is created, so that the stream task captures
+        // the sender while it is spawned.
+        let (stream_closed_tx, mut stream_closed_rx) = mpsc::channel::<String>(16);
+        session_manager.set_stream_closed_channel(stream_closed_tx);
+        // Also captured so that reconnect_session can rebuild a session that was evicted
+        // or reaped meanwhile.
+        session_manager.set_telemetry_command_channel(telemetry_command_tx);
+
+        let mut rpc_client = match self.get_session().await {
+            Ok(rpc_client) => rpc_client,
+            Err(error) => {
+                // Roll back, so that a client whose startup failed is not considered started.
+                // Reference Java: the client service ends up in state FAILED.
+                self.shutdown_tx = None;
+                self.telemetry_command_tx = None;
+                return Err(error.with_operation(OPERATION_CLIENT_START));
+            }
+        };
 
         let route_manager = self.route_manager.clone();
 
         let settings = self.settings.clone();
+        let client_id = self.id.clone();
+        let access_endpoints = self.access_endpoints.endpoint_url().to_string();
         tokio::spawn(async move {
             rpc_client.is_started();
-            let seconds_30 = std::time::Duration::from_secs(30);
-            let mut heartbeat_interval = tokio::time::interval(seconds_30);
-            let mut sync_settings_interval =
-                tokio::time::interval_at(Instant::now() + seconds_30, seconds_30);
-            let mut sync_route_timer = tokio::time::interval(seconds_30);
+            let mut heartbeat_interval = tokio::time::interval(HEART_BEAT_INTERVAL);
+            let mut log_stats_interval = tokio::time::interval_at(
+                Instant::now() + LOG_STATS_INITIAL_DELAY,
+                LOG_STATS_PERIOD,
+            );
+            let mut sync_settings_interval = tokio::time::interval_at(
+                Instant::now() + SYNC_SETTINGS_DELAY,
+                SYNC_SETTINGS_PERIOD,
+            );
+            let mut stream_check_interval = tokio::time::interval_at(
+                Instant::now() + STREAM_CHECK_INTERVAL,
+                STREAM_CHECK_INTERVAL,
+            );
+            let mut sync_route_timer = tokio::time::interval(ROUTE_SYNC_INTERVAL);
+            let mut session_cleanup_timer = tokio::time::interval_at(
+                Instant::now() + SESSION_CLEANUP_INTERVAL,
+                SESSION_CLEANUP_INTERVAL,
+            );
+            // Consecutive heartbeat transport failures per peer; a session is only evicted
+            // after the failure threshold is reached, so a transient blip does not tear a
+            // working connection down.
+            let mut heartbeat_failures: HashMap<String, u32> = HashMap::new();
             loop {
                 select! {
                     _ = heartbeat_interval.tick() => {
                         let sessions = session_manager.get_all_sessions().await;
                         if let Err(e) = sessions {
                             error!(
-                                "send heartbeat failed: failed to get sessions: {}",
-                                e
+                                "[Bug] Exception raised while preparing heartbeat, clientId={}, error={}",
+                                client_id, e
                             );
                             continue;
                         }
@@ -222,55 +394,176 @@ impl Client {
                             let peer = session.peer().to_string();
                             let response = Self::heart_beat_inner(session, &group, &namespace, &client_type).await;
                             if let Err(e) = response {
-                                error!(
-                                    "send heartbeat failed: failed to send heartbeat rpc: {}",
-                                    e
+                                warn!(
+                                    "Failed to send heartbeat, endpoints={}, clientId={}, error={}",
+                                    peer, client_id, e
                                 );
+                                // The endpoint did not answer at all. Evict it only after
+                                // the failure threshold is reached so that the next access
+                                // rebuilds it against a fresh connection, instead of
+                                // keeping a dead endpoint around forever.
+                                let failures = heartbeat_failures.entry(peer.clone()).or_insert(0);
+                                *failures += 1;
+                                if *failures >= HEART_BEAT_FAILURE_THRESHOLD {
+                                    warn!(
+                                        "Try to recover transport, endpoints={}, reason=heartbeat failure, clientId={}",
+                                        peer, client_id
+                                    );
+                                    session_manager.evict_session(&peer).await;
+                                    heartbeat_failures.remove(&peer);
+                                }
                                 continue;
                             }
                             let result =
                                 handle_response_status(response.unwrap().status, OPERATION_HEARTBEAT);
                             if let Err(e) = result {
-                                error!(
-                                    "send heartbeat failed: server return error: {}",
-                                    e
+                                warn!(
+                                    "Failed to send heartbeat, code={}, status message=[{}], endpoints={}, clientId={}",
+                                    status_code(&e),
+                                    status_message(&e),
+                                    peer,
+                                    client_id
                                 );
+                                heartbeat_failures.remove(&peer);
+                                // A business error such as `cannot find client` means the
+                                // server no longer knows this client, which happens when a
+                                // failover moved the traffic to another instance. Rebuild
+                                // the telemetry stream: the telemetry RPC itself
+                                // re-registers the client with the new instance.
+                                warn!(
+                                    "Try to recover transport, endpoints={}, reason=heartbeat failure, statusCode={}, clientId={}",
+                                    peer,
+                                    status_code(&e),
+                                    client_id
+                                );
+                                match session_manager.reconnect_session(&peer, &settings).await {
+                                    Ok(_) => {}
+                                    Err(re) => {
+                                        warn!(
+                                            "Failed to rebuild telemetry while recovering transport, endpoints={}, reason=heartbeat failure, clientId={}, error={}",
+                                            peer, client_id, re
+                                        );
+                                    }
+                                }
                                 continue;
                             }
-                            debug!("send heartbeat to server success, peer={}",peer);
+                            heartbeat_failures.remove(&peer);
+                            log_heartbeat_success(&peer, &client_id);
                         }
                     },
+                    _ = log_stats_interval.tick() => {
+                        // Reference Java: ClientManagerImpl logs the statistics every 60s.
+                        info!(
+                            "Start to log statistics, clientVersion={}, clientEndpoints={}, os description=[{}], clientId={}",
+                            SDK_VERSION,
+                            access_endpoints,
+                            os_description(),
+                            client_id
+                        );
+                    },
                     _ = sync_settings_interval.tick() => {
-                        let sessions = session_manager.get_all_sessions().await;
-                        if let Err(e) = sessions {
-                            error!("sync settings failed: failed to get sessions: {}", e);
-                            continue;
-                        }
-                        for mut session in sessions.unwrap() {
-                            let peer = session.peer().to_string();
-                            let result = session.update_settings(settings.clone()).await;
-                            if let Err(e) = result {
-                                error!("sync settings failed: failed to call rpc: {}", e);
-                                continue;
+                        // Sync on the registered sessions, not on shadow copies: rebuilding a
+                        // stream on a throw-away copy loses it immediately, which is what left
+                        // the client with a new one-off stream on every cycle.
+                        session_manager.sync_settings(&settings).await;
+                    },
+                    _ = stream_check_interval.tick() => {
+                        session_manager.recover_broken_streams(&settings).await;
+                    },
+                    _ = session_cleanup_timer.tick() => {
+                        // Keep the session map from growing without bound: drop sessions whose
+                        // long-lived connection is gone, or that nobody used for a long time.
+                        session_manager.clear_dead_and_idle_sessions().await;
+                    },
+                    peer = stream_closed_rx.recv() => {
+                        match peer {
+                            Some(peer) => {
+                                // Retry in the background: the first attempt follows the
+                                // initial back-off delay, then the delay doubles up to a
+                                // cap, so a permanently offline endpoint is not hammered
+                                // once a second. After the attempt budget is exhausted the
+                                // endpoint is left to the periodic stream check, the
+                                // heartbeat and the next business traffic.
+                                let session_manager = session_manager.clone();
+                                let settings = settings.clone();
+                                let client_id = client_id.clone();
+                                tokio::spawn(async move {
+                                    let mut delay = RECONNECT_BACKOFF_DELAY;
+                                    for attempt in 1..=RECONNECT_MAX_ATTEMPTS {
+                                        tokio::time::sleep(delay).await;
+                                        match session_manager
+                                            .reconnect_session(&peer, &settings)
+                                            .await
+                                        {
+                                            Ok(true) => {
+                                                debug!(
+                                                    "Renew requestObserver successfully, endpoints={}, attempt={}, clientId={}",
+                                                    peer, attempt, client_id
+                                                );
+                                                return;
+                                            }
+                                            Ok(false) => {
+                                                // Nothing could be driven (no access
+                                                // endpoints configured); retrying without
+                                                // a session to rebuild on is pointless.
+                                                warn!(
+                                                    "Failed to rebuild telemetry because client session does not exist, endpoints={}, clientId={}",
+                                                    peer, client_id
+                                                );
+                                                return;
+                                            }
+                                            Err(e) => {
+                                                delay = (delay * 2).min(RECONNECT_RETRY_MAX_DELAY);
+                                                error!(
+                                                    "Failed to renew requestObserver, attempt to renew later, endpoints={}, delay={:?}, clientId={}, error={}",
+                                                    peer, delay, client_id, e
+                                                );
+                                            }
+                                        }
+                                    }
+                                    error!(
+                                        "Give up renewing requestObserver, it will be renewed by the periodic stream check, endpoints={}, maxAttempts={}, clientId={}",
+                                        peer, RECONNECT_MAX_ATTEMPTS, client_id
+                                    );
+                                });
                             }
-                            debug!("sync settings success, peer = {}", peer);
+                            None => {
+                                // Unreachable while the session manager is alive: it holds
+                                // a sender of this channel.
+                                error!(
+                                    "[Bug] Stream closed channel was closed unexpectedly, clientId={}",
+                                    client_id
+                                );
+                            }
                         }
-
                     },
                     _ = sync_route_timer.tick() => {
                         let result = route_manager.sync_route_data(&mut rpc_client).await;
                         if let Err(e) = result {
-                            error!("sync route failed: {}", e);
+                            error!(
+                                "Exception raised while updating topic route cache, clientId={}, error={}",
+                                client_id, e
+                            );
                         }
                     },
                     _ = &mut shutdown_rx => {
-                        info!("receive shutdown signal, stop heartbeat and telemetry tasks.");
                         break;
                     }
                 }
             }
-            info!("heartbeat and telemetry task were stopped");
+            info!(
+                "Shutdown the client scheduler successfully, clientId={}",
+                client_id
+            );
         });
+        info!(
+            "The client manager starts successfully, clientId={}",
+            self.id
+        );
+        info!(
+            "The rocketmq client starts successfully, clientId={}",
+            self.id
+        );
         Ok(())
     }
 
@@ -287,42 +580,69 @@ impl Client {
     }
 
     pub(crate) async fn shutdown(mut self) -> Result<(), ClientError> {
-        self.check_started(OPERATION_CLIENT_SHUTDOWN)?;
-        let mut rpc_client = self.get_session().await?;
-        self.telemetry_command_tx = None;
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        let group = self.option.group.as_ref().map(|group| Resource {
-            name: group.to_string(),
-            resource_namespace: self.option.namespace.to_string(),
-        });
-        let response = rpc_client.notify_shutdown(NotifyClientTerminationRequest { group });
-        handle_response_status(response.await?.status, OPERATION_CLIENT_SHUTDOWN)?;
-        self.session_manager.shutdown().await;
-        Ok(())
+        self.shutdown_ref().await
     }
 
     /// Shutdown without consuming self (for internal use)
+    ///
+    /// Reference Java: `ClientImpl#shutDown`. A failure to notify the termination is logged and
+    /// does not stop the shutdown, so the scheduler and the sessions are always released.
     pub(crate) async fn shutdown_ref(&mut self) -> Result<(), ClientError> {
         self.check_started(OPERATION_CLIENT_SHUTDOWN)?;
-        let mut rpc_client = self.get_session().await?;
+        info!(
+            "Begin to shutdown the rocketmq client, clientId={}",
+            self.id
+        );
+        info!(
+            "Notify remote that client is terminated, clientId={}",
+            self.id
+        );
+        if let Err(e) = self.notify_client_termination().await {
+            error!(
+                "Failed to notify remote that client is terminated, clientId={}, error={}",
+                self.id, e
+            );
+        }
         self.telemetry_command_tx = None;
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        info!(
+            "Begin to release all telemetry sessions, clientId={}",
+            self.id
+        );
+        self.session_manager.shutdown().await;
+        info!(
+            "Release all telemetry sessions successfully, clientId={}",
+            self.id
+        );
+        info!(
+            "Shutdown the rocketmq client successfully, clientId={}",
+            self.id
+        );
+        Ok(())
+    }
+
+    async fn notify_client_termination(&self) -> Result<(), ClientError> {
+        let mut rpc_client = self.get_session().await?;
         let group = self.option.group.as_ref().map(|group| Resource {
             name: group.to_string(),
             resource_namespace: self.option.namespace.to_string(),
         });
-        let response = rpc_client.notify_shutdown(NotifyClientTerminationRequest { group });
-        handle_response_status(response.await?.status, OPERATION_CLIENT_SHUTDOWN)?;
-        self.session_manager.shutdown().await;
-        Ok(())
+        let response = rpc_client
+            .notify_shutdown(NotifyClientTerminationRequest { group })
+            .await?;
+        handle_response_status(response.status, OPERATION_CLIENT_SHUTDOWN)
     }
 
     pub(crate) fn client_id(&self) -> &str {
         &self.id
+    }
+
+    /// Handle of the shared long-polling timeout, so that consumers can apply a
+    /// server-pushed settings update to it from their telemetry loop.
+    pub(crate) fn long_polling_timeout_handle(&self) -> SharedLongPollingTimeout {
+        Arc::clone(&self.long_polling_timeout)
     }
 
     /// Get the client type
@@ -473,11 +793,8 @@ impl Client {
         endpoints: &Endpoints,
         messages: Vec<Message>,
     ) -> Result<Vec<SendReceipt>, ClientError> {
-        self.send_message_inner(
-            self.get_session_with_endpoints(endpoints).await.unwrap(),
-            messages,
-        )
-        .await
+        let rpc_client = self.get_session_with_endpoints(endpoints).await?;
+        self.send_message_inner(rpc_client, messages).await
     }
 
     pub(crate) async fn recall_message(
@@ -485,11 +802,8 @@ impl Client {
         endpoints: &Endpoints,
         request: RecallMessageRequest,
     ) -> Result<RecallMessageResponse, ClientError> {
-        self.recall_message_inner(
-            self.get_session_with_endpoints(endpoints).await.unwrap(),
-            request,
-        )
-        .await
+        let rpc_client = self.get_session_with_endpoints(endpoints).await?;
+        self.recall_message_inner(rpc_client, request).await
     }
 
     pub(crate) async fn send_message_inner<T: RPCClient + 'static>(
@@ -525,8 +839,9 @@ impl Client {
         batch_size: i32,
         invisible_duration: Duration,
     ) -> Result<Vec<Message>, ClientError> {
+        let rpc_client = self.get_session_with_endpoints(endpoints).await?;
         self.receive_message_inner(
-            self.get_session_with_endpoints(endpoints).await.unwrap(),
+            rpc_client,
             message_queue,
             expression,
             batch_size,
@@ -553,8 +868,10 @@ impl Client {
             batch_size,
             invisible_duration: Some(invisible_duration),
             auto_renew: false,
+            // Read from the shared handle: the server may have pushed a new value through
+            // the telemetry stream since this client was created.
             long_polling_timeout: Some(
-                Duration::try_from(*self.option.long_polling_timeout()).unwrap(),
+                Duration::try_from(*self.long_polling_timeout.read()).unwrap(),
             ),
             attempt_id: None,
         };
@@ -596,17 +913,14 @@ impl Client {
         &self,
         ack_entry: &T,
     ) -> Result<AckMessageResultEntry, ClientError> {
+        let rpc_client = self
+            .get_session_with_endpoints(ack_entry.endpoints())
+            .await?;
         let result = self
             .ack_message_inner(
-                self.get_session_with_endpoints(ack_entry.endpoints())
-                    .await
-                    .unwrap(),
+                rpc_client,
                 ack_entry.topic(),
-                vec![pb::AckMessageEntry {
-                    message_id: ack_entry.message_id(),
-                    receipt_handle: ack_entry.receipt_handle(),
-                    lite_topic: None,
-                }],
+                vec![build_ack_message_entry(ack_entry)],
             )
             .await?;
         Ok(result[0].clone())
@@ -639,15 +953,17 @@ impl Client {
         ack_entry: &T,
         invisible_duration: Duration,
     ) -> Result<String, ClientError> {
+        let rpc_client = self
+            .get_session_with_endpoints(ack_entry.endpoints())
+            .await?;
         let result = self
             .change_invisible_duration_inner(
-                self.get_session_with_endpoints(ack_entry.endpoints())
-                    .await
-                    .unwrap(),
+                rpc_client,
                 ack_entry.topic(),
                 ack_entry.receipt_handle(),
                 invisible_duration,
                 ack_entry.message_id(),
+                ack_entry.lite_topic().map(|topic| topic.to_string()),
             )
             .await?;
         Ok(result)
@@ -660,6 +976,7 @@ impl Client {
         receipt_handle: String,
         invisible_duration: Duration,
         message_id: String,
+        lite_topic: Option<String>,
     ) -> Result<String, ClientError> {
         let request = ChangeInvisibleDurationRequest {
             group: Some(Resource {
@@ -673,8 +990,13 @@ impl Client {
             receipt_handle,
             invisible_duration: Some(invisible_duration),
             message_id,
-            lite_topic: None,
-            suspend: None,
+            // Reference Java: ConsumerImpl#wrapChangeInvisibleDuration. A lite simple consumer that
+            // changes the invisible duration of a lite message asks the broker to suspend the lite
+            // queue until then, instead of only rescheduling this message.
+            suspend: (lite_topic.is_some()
+                && matches!(self.option.client_type, ClientType::LiteSimpleConsumer))
+            .then_some(true),
+            lite_topic,
         };
         let response = rpc_client.change_invisible_duration(request).await?;
         handle_response_status(response.status, OPERATION_ACK_MESSAGE)?;
@@ -683,11 +1005,24 @@ impl Client {
 }
 
 impl TopicRouteManager {
-    pub(crate) fn new(namespace: String, access_endpoints: Endpoints) -> Self {
+    /// Put a route into the cache, for the tests of the route users.
+    #[cfg(test)]
+    pub(crate) fn insert_route_for_test(&self, topic: &str, queue: Vec<MessageQueue>) {
+        self.route_table.lock().insert(
+            topic.to_string(),
+            RouteStatus::Found(Arc::new(Route {
+                index: AtomicUsize::new(0),
+                queue,
+            })),
+        );
+    }
+
+    pub(crate) fn new(namespace: String, access_endpoints: Endpoints, client_id: String) -> Self {
         Self {
             namespace,
             access_endpoints,
             route_table: Arc::new(Mutex::new(HashMap::new())),
+            client_id,
         }
     }
 
@@ -699,7 +1034,12 @@ impl TopicRouteManager {
         {
             topics = self.route_table.lock().keys().cloned().collect();
         }
-        debug!("sync topic route of topics {:?}", topics);
+        // Deliberately at DEBUG where Java's `ClientImpl#updateRouteCache` uses INFO: it fires
+        // every 30s; a route that changed is logged at INFO below.
+        debug!(
+            "Start to update route cache for a new round, clientId={}",
+            self.client_id
+        );
         for topic in topics {
             self.topic_route_inner(rpc_client, &topic).await?;
         }
@@ -711,10 +1051,23 @@ impl TopicRouteManager {
         rpc_client: &mut T,
         topics: Vec<String>,
     ) -> Result<(), ClientError> {
-        debug!("sync topic route of topics {:?}.", topics);
-        for topic in topics {
-            self.topic_route_inner(rpc_client, topic.as_str()).await?;
+        info!(
+            "Begin to fetch topic(s) route data from remote during client startup, clientId={}, topics={:?}",
+            self.client_id, topics
+        );
+        for topic in topics.iter() {
+            if let Err(e) = self.topic_route_inner(rpc_client, topic.as_str()).await {
+                error!(
+                    "Fetch topics failed when client start, clientId={}, topics={:?}, error={}",
+                    self.client_id, topics, e
+                );
+                return Err(e);
+            }
         }
+        info!(
+            "Fetch topic route data from remote successfully during startup, clientId={}, topics={:?}",
+            self.client_id, topics
+        );
         Ok(())
     }
 
@@ -723,7 +1076,6 @@ impl TopicRouteManager {
         rpc_client: &mut T,
         topic: &str,
     ) -> Result<Arc<Route>, ClientError> {
-        debug!("query route for topic={}", topic);
         let rx = match self
             .route_table
             .lock()
@@ -770,20 +1122,28 @@ impl TopicRouteManager {
 
         // send result to all waiters
         if let Ok(route) = result {
-            debug!("query route for topic={} success: route={:?}", topic, route);
             let route = Arc::new(route);
             let mut route_table_lock = self.route_table.lock();
 
             // if message queues in previous and new route are the same, just keep the previous.
             if let Some(RouteStatus::Found(prev)) = route_table_lock.get(topic) {
                 if prev.queue == route.queue {
+                    // Deliberately at DEBUG where Java's `ClientImpl#fetchTopicRoute` uses
+                    // INFO: an unchanged route would be logged in full every 30s.
+                    debug!(
+                        "Fetch topic route successfully, clientId={}, topic={}, topicRouteData={:?}",
+                        self.client_id, topic, route.queue
+                    );
                     return Ok(Arc::clone(prev));
                 }
             }
+            info!(
+                "Fetch topic route successfully, clientId={}, topic={}, topicRouteData={:?}",
+                self.client_id, topic, route.queue
+            );
 
             let prev =
                 route_table_lock.insert(topic.to_owned(), RouteStatus::Found(Arc::clone(&route)));
-            info!("update route for topic={}", topic);
 
             if let Some(RouteStatus::Querying(Some(mut v))) = prev {
                 for item in v.drain(..) {
@@ -793,7 +1153,10 @@ impl TopicRouteManager {
             Ok(route)
         } else {
             let err = result.unwrap_err();
-            warn!("query route for topic={} failed: error={}", topic, err);
+            error!(
+                "Failed to fetch topic route, clientId={}, topic={}, error={}",
+                self.client_id, topic, err
+            );
             let mut route_table_lock = self.route_table.lock();
             // keep the existing route if error occurs.
             if let Some(RouteStatus::Found(prev)) = route_table_lock.get(topic) {
@@ -830,8 +1193,10 @@ impl TopicRouteManager {
         let response = rpc_client.query_route(request).await?;
         handle_response_status(response.status, OPERATION_QUERY_ROUTE)?;
 
+        // Start round-robin at a random queue, as Java SubscriptionLoadBalancer /
+        // PublishingLoadBalancer do, so that clients do not all start with the same queue.
         let route = Route {
-            index: AtomicUsize::new(0),
+            index: AtomicUsize::new(random_index()),
             queue: response.message_queues,
         };
         Ok(route)
@@ -840,7 +1205,6 @@ impl TopicRouteManager {
     pub(crate) fn find_topic_route(&self, topic: &str) -> Option<Arc<Route>> {
         self.route_table.lock().get(topic).and_then(|route_status| {
             if let RouteStatus::Found(route) = route_status {
-                // debug!(self.logger, "get route for topic={} from cache", topic);
                 Some(Arc::clone(route))
             } else {
                 None
@@ -862,22 +1226,60 @@ impl TopicRouteManager {
     }
 }
 
+/// A random start index in `[0, i32::MAX)`, like Java `RandomUtils.nextInt(0, Integer.MAX_VALUE)`.
+fn random_index() -> usize {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    (RandomState::new().build_hasher().finish() % i32::MAX as u64) as usize
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionManager {
     client_id: String,
     option: ClientOption,
     session_map: tokio::sync::Mutex<HashMap<String, Session>>,
+    /// Long-polling timeout shared with every session, see [`SharedLongPollingTimeout`].
+    long_polling_timeout: SharedLongPollingTimeout,
+    /// Sender of the channel stream-end notifications are sent through; handed to every
+    /// session when it is created.
+    stream_closed_tx: Mutex<Option<mpsc::Sender<String>>>,
+    /// Sender of the client's telemetry command channel, captured on start so that
+    /// `reconnect_session` can rebuild a missing session from scratch.
+    telemetry_command_tx: Mutex<Option<mpsc::Sender<pb::telemetry_command::Command>>>,
 }
 
 #[automock]
 impl SessionManager {
-    pub(crate) fn new(client_id: String, option: &ClientOption) -> Self {
+    pub(crate) fn new(
+        client_id: String,
+        option: &ClientOption,
+        long_polling_timeout: SharedLongPollingTimeout,
+    ) -> Self {
         let session_map = tokio::sync::Mutex::new(HashMap::new());
         SessionManager {
             client_id,
             option: option.clone(),
             session_map,
+            long_polling_timeout,
+            stream_closed_tx: Mutex::new(None),
+            telemetry_command_tx: Mutex::new(None),
         }
+    }
+
+    /// Register the channel telemetry stream-end notifications are sent through.
+    ///
+    /// Must be called before the first session is created.
+    pub(crate) fn set_stream_closed_channel(&self, tx: mpsc::Sender<String>) {
+        *self.stream_closed_tx.lock() = Some(tx);
+    }
+
+    /// Capture the client's telemetry command channel so that `reconnect_session` can
+    /// rebuild a missing session from scratch. Called by `Client::start`.
+    pub(crate) fn set_telemetry_command_channel(
+        &self,
+        tx: mpsc::Sender<pb::telemetry_command::Command>,
+    ) {
+        *self.telemetry_command_tx.lock() = Some(tx);
     }
 
     pub(crate) async fn get_or_create_session(
@@ -891,7 +1293,16 @@ impl SessionManager {
         if session_map.contains_key(&endpoint_url) {
             Ok(session_map.get(&endpoint_url).unwrap().shadow_session())
         } else {
-            let mut session = Session::new(endpoints, self.client_id.clone(), &self.option).await?;
+            let mut session = Session::new(
+                endpoints,
+                self.client_id.clone(),
+                &self.option,
+                Arc::clone(&self.long_polling_timeout),
+            )
+            .await?;
+            if let Some(tx) = self.stream_closed_tx.lock().clone() {
+                session.set_stream_closed_tx(tx);
+            }
             session.start(settings, telemetry_command_tx).await?;
             let shadow_session = session.shadow_session();
             session_map.insert(endpoint_url.clone(), session);
@@ -901,15 +1312,200 @@ impl SessionManager {
     pub(crate) async fn get_all_sessions(&self) -> Result<Vec<Session>, ClientError> {
         let session_map = self.session_map.lock().await;
         let mut sessions = Vec::new();
-        for (_, session) in session_map.iter() {
+        for session in session_map.values() {
             sessions.push(session.shadow_session());
         }
         Ok(sessions)
     }
 
+    /// Drop the session bound to `endpoint_url`, if it is still the one registered under
+    /// that key.
+    ///
+    /// A session removed here is torn down and a later call to
+    /// [`Self::get_or_create_session`] rebuilds it from scratch, which is the only way to
+    /// recover from a server that closed the connection for good.
+    ///
+    /// Mirrors `ClientImpl#removeClientSession` of the Java client.
+    pub(crate) async fn evict_session(&self, endpoint_url: &str) -> bool {
+        let mut session_map = self.session_map.lock().await;
+        match session_map.remove(endpoint_url) {
+            Some(mut session) => {
+                session.shutdown();
+                info!(
+                    "Remove client session, clientId={}, endpoints={}",
+                    self.client_id, endpoint_url
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Re-establish the telemetry stream of the session bound to `endpoint_url`.
+    ///
+    /// Rebuilding the stream also re-registers the client with the server instance that
+    /// answers, which is what recovers from a failover or rolling deployment where the
+    /// server no longer knows this client (`cannot find client`, `settings is null`).
+    ///
+    /// The session is taken out of the map for the duration of the RPC so that other
+    /// callers are not blocked on the network round trip. On failure it is put back so
+    /// that the reconnect retry loop keeps driving recovery on the same session even when
+    /// the client is idle.
+    ///
+    /// Returns `Ok(true)` when the stream of `endpoint_url` was re-established. A session
+    /// that is missing from the map (evicted or reaped meanwhile) is rebuilt against that
+    /// same endpoint, so an idle client keeps a driver for recovery even when no traffic
+    /// refers to the endpoint anymore. `Ok(false)` means nothing could be driven (no
+    /// telemetry command channel captured yet).
+    pub(crate) async fn reconnect_session(
+        &self,
+        endpoint_url: &str,
+        settings: &TelemetryCommand,
+    ) -> Result<bool, ClientError> {
+        // Take the session out of the map and release the lock before any await: the
+        // rebuild path below calls get_or_create_session, which locks the same map again
+        // (tokio::sync::Mutex is not reentrant).
+        let session_opt = {
+            let mut session_map = self.session_map.lock().await;
+            session_map.remove(endpoint_url)
+        };
+        let Some(mut session) = session_opt else {
+            // The session was evicted or reaped meanwhile. Rebuild it against the very
+            // endpoint that was asked for: rebuilding the access session instead would
+            // leave this peer without a stream while still reporting `Ok(true)`, which
+            // makes the reconnect retry loop log "re-established" and stop. Every key of
+            // `session_map` comes from `Endpoints::endpoint_url`, so it round-trips back
+            // into a valid endpoint here.
+            let telemetry_command_tx = self.telemetry_command_tx.lock().clone();
+            let Some(telemetry_command_tx) = telemetry_command_tx else {
+                return Ok(false);
+            };
+            let endpoints = Endpoints::from_url(endpoint_url)?;
+            return self
+                .get_or_create_session(&endpoints, settings.clone(), telemetry_command_tx)
+                .await
+                .map(|_| true);
+        };
+        match session.reconnect(settings.clone()).await {
+            Ok(()) => {
+                self.session_map
+                    .lock()
+                    .await
+                    .insert(endpoint_url.to_string(), session);
+                Ok(true)
+            }
+            Err(e) => {
+                // Keep the session registered so that the reconnect retry loop keeps
+                // retrying on it; dropping it here would leave an idle client without any
+                // driver to re-establish the stream until the next traffic arrives.
+                self.session_map
+                    .lock()
+                    .await
+                    .insert(endpoint_url.to_string(), session);
+                Err(e)
+            }
+        }
+    }
+
+    /// Push the client settings to every session that currently holds a telemetry stream.
+    ///
+    /// This deliberately operates on the *registered* sessions rather than on throw-away
+    /// shadow copies: a shadow that rebuilds its telemetry stream would drop that stream
+    /// again as soon as it goes out of scope, which used to leave the registered session
+    /// permanently without a stream (one short-lived stream per sync interval, and a dead
+    /// endpoint that fails on every cycle). Mirrors `ClientImpl#syncSettings` of the Java
+    /// client, where the same `ClientSession` instance is reused.
+    ///
+    /// Sessions whose stream cannot be restored are evicted so that `session_map` shrinks
+    /// instead of accumulating dead endpoints.
+    pub(crate) async fn sync_settings(&self, settings: &TelemetryCommand) {
+        self.update_settings_of_sessions(settings, false).await;
+    }
+
+    /// Rebuild the telemetry stream of every session that lost it, and leave the healthy
+    /// sessions alone.
+    ///
+    /// Sessions whose stream cannot be restored are evicted, like in [`Self::sync_settings`].
+    pub(crate) async fn recover_broken_streams(&self, settings: &TelemetryCommand) {
+        self.update_settings_of_sessions(settings, true).await;
+    }
+
+    async fn update_settings_of_sessions(&self, settings: &TelemetryCommand, broken_only: bool) {
+        let mut session_map = self.session_map.lock().await;
+        let mut broken: Vec<String> = Vec::new();
+        for (endpoint_url, session) in session_map.iter_mut() {
+            if broken_only && session.is_started() {
+                continue;
+            }
+            match session.update_settings(settings.clone()).await {
+                Ok(()) => {
+                    debug!(
+                        "Sync settings to remote successfully, endpoints={}, clientId={}",
+                        endpoint_url, self.client_id
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to telemeter settings, clientId={}, endpoints={}, error={}",
+                        self.client_id, endpoint_url, e
+                    );
+                    broken.push(endpoint_url.clone());
+                }
+            }
+        }
+        for endpoint_url in broken {
+            if let Some(mut session) = session_map.remove(&endpoint_url) {
+                session.shutdown();
+                info!(
+                    "Remove client session, clientId={}, endpoints={}",
+                    self.client_id, endpoint_url
+                );
+            }
+        }
+    }
+
+    /// Forget the sessions that are no longer usable.
+    ///
+    /// Two kinds of session are dropped, both of which used to accumulate forever because
+    /// `session_map` only ever grew:
+    ///
+    /// * sessions whose telemetry stream is gone, i.e. the long-lived connection was lost
+    ///   (for example after a rolling deployment of the server);
+    /// * sessions that have been idle for longer than [`SESSION_MAX_IDLE_DURATION`],
+    ///   mirroring `ClientManagerImpl#clearIdleRpcClients` of the Java client.
+    ///
+    /// Every dropped session is torn down so that the next access rebuilds it.
+    pub(crate) async fn clear_dead_and_idle_sessions(&self) {
+        let mut session_map = self.session_map.lock().await;
+        let stale: Vec<String> = session_map
+            .iter()
+            .filter(|(_, session)| {
+                !session.is_healthy() || session.idle_duration() > SESSION_MAX_IDLE_DURATION
+            })
+            .map(|(url, _)| url.clone())
+            .collect();
+        for url in stale {
+            if let Some(mut session) = session_map.remove(&url) {
+                let idle_duration = session.idle_duration();
+                session.shutdown();
+                if idle_duration > SESSION_MAX_IDLE_DURATION {
+                    info!(
+                        "Rpc client has been idle for a long time, endpoints={}, idleDuration={:?}, rpcClientMaxIdleDuration={:?}, clientId={}",
+                        url, idle_duration, SESSION_MAX_IDLE_DURATION, self.client_id
+                    );
+                } else {
+                    info!(
+                        "Remove client session, clientId={}, endpoints={}",
+                        self.client_id, url
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) async fn shutdown(&self) {
         let mut session_map = self.session_map.lock().await;
-        for (_, session) in session_map.iter_mut() {
+        for session in session_map.values_mut() {
             session.shutdown();
         }
         session_map.clear();
@@ -947,6 +1543,7 @@ pub(crate) mod tests {
             route_table: Arc::new(Mutex::new(HashMap::new())),
             access_endpoints: Endpoints::from_url("http://localhost:8081").unwrap(),
             namespace: "".to_string(),
+            client_id: "test_client".to_string(),
         }
     }
 
@@ -957,7 +1554,19 @@ pub(crate) mod tests {
                 group: Some("group".to_string()),
                 ..Default::default()
             },
+            Arc::new(RwLock::new(std::time::Duration::from_secs(40))),
         )
+    }
+
+    fn mock_session(started: bool) -> Session {
+        let mut session = MockSession::default();
+        session.expect_is_started().return_const(started);
+        session.expect_is_healthy().return_const(started);
+        session
+            .expect_idle_duration()
+            .return_const(std::time::Duration::ZERO);
+        session.expect_shutdown().returning(|| ());
+        session
     }
 
     fn new_client_for_test() -> Client {
@@ -973,6 +1582,7 @@ pub(crate) mod tests {
             settings: TelemetryCommand::default(),
             telemetry_command_tx: None,
             shutdown_tx: None,
+            long_polling_timeout: Arc::new(RwLock::new(std::time::Duration::from_secs(40))),
         }
     }
 
@@ -987,6 +1597,7 @@ pub(crate) mod tests {
             settings: TelemetryCommand::default(),
             telemetry_command_tx: Some(tx),
             shutdown_tx: None,
+            long_polling_timeout: Arc::new(RwLock::new(std::time::Duration::from_secs(40))),
         }
     }
 
@@ -1011,10 +1622,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn client_get_session() {
+        let _m = MTX.lock();
         let context = MockSession::new_context();
-        context.expect().returning(|_, _, _| {
+        context.expect().returning(|_, _, _, _| {
             let mut session = MockSession::default();
             session.expect_start().returning(|_, _| Ok(()));
+            session.expect_set_stream_closed_tx().returning(|_| ());
             session
                 .expect_shadow_session()
                 .returning(|| MockSession::default());
@@ -1030,6 +1643,82 @@ pub(crate) mod tests {
             .get_session_with_endpoints(&Endpoints::from_url("localhost:8081").unwrap())
             .await;
         assert!(result.is_ok());
+    }
+
+    /// Reference Java: `ClientImpl#shutDown` releases the sessions and stops the scheduler even
+    /// when notifying the termination fails, which only logs the failure.
+    #[tokio::test]
+    async fn shutdown_releases_resources_when_notify_termination_fails() {
+        let (logs, _guard) = crate::util::test_log::capture();
+        let released = Arc::new(AtomicUsize::new(0));
+        let _m = MTX.lock();
+        let context = MockSession::new_context();
+        let counter = Arc::clone(&released);
+        context.expect().returning(move |_, _, _, _| {
+            let mut session = MockSession::default();
+            session.expect_start().returning(|_, _| Ok(()));
+            session.expect_set_stream_closed_tx().returning(|_| ());
+            session.expect_shadow_session().returning(|| {
+                let mut shadow = MockSession::default();
+                shadow.expect_notify_shutdown().returning(|_| {
+                    Err(ClientError::new(
+                        ErrorKind::ServerUnavailable,
+                        "server unavailable",
+                        "test.notify_shutdown",
+                    ))
+                });
+                shadow
+            });
+            let counter = Arc::clone(&counter);
+            session.expect_shutdown().returning(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+            Ok(session)
+        });
+        let mut client = new_client_with_session_manager(new_session_manager());
+        let (tx, _rx) = mpsc::channel(16);
+        client.start(tx).await.unwrap();
+        // The mocked `Session::new` is only needed while the session is created.
+        drop(context);
+        drop(_m);
+
+        let result = client.shutdown_ref().await;
+
+        assert!(result.is_ok(), "{:?}", result);
+        assert!(!client.is_started());
+        assert_eq!(1, released.load(Ordering::SeqCst));
+        assert!(client.session_manager.session_map.lock().await.is_empty());
+        assert!(logs.contains(
+            "ERROR",
+            "Failed to notify remote that client is terminated, clientId="
+        ));
+    }
+
+    // Reference Java: a client whose startup failed is not running (Guava `Service` state FAILED).
+    #[tokio::test]
+    async fn client_start_failure_leaves_client_not_started() {
+        let _m = MTX.lock();
+        let context = MockSession::new_context();
+        context.expect().returning(|_, _, _, _| {
+            let mut session = MockSession::default();
+            session.expect_set_stream_closed_tx().returning(|_| ());
+            session.expect_start().returning(|_, _| {
+                Err(ClientError::new(
+                    ErrorKind::ClientInternal,
+                    "send rpc telemetry failed",
+                    "session.start",
+                ))
+            });
+            Ok(session)
+        });
+        let mut client = new_client_with_session_manager(new_session_manager());
+        let (tx, _rx) = mpsc::channel(16);
+        let result = client.start(tx).await;
+        assert!(result.is_err());
+        assert!(!client.is_started());
+        assert!(client.telemetry_command_tx.is_none());
+        let error = client.get_session().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ClientIsNotRunning);
     }
 
     pub(crate) fn new_topic_route_response() -> Result<QueryRouteResponse, ClientError> {
@@ -1088,6 +1777,54 @@ pub(crate) mod tests {
         let topic = topic.clone().unwrap();
         assert_eq!(topic.name, "DefaultCluster");
         assert_eq!(topic.resource_namespace, "default");
+    }
+
+    /// Deliberate difference from Java, which logs every successful heartbeat at INFO: one
+    /// line per session every 10s carries nothing a user needs.
+    #[test]
+    fn heartbeat_success_is_logged_at_debug() {
+        let (logs, _guard) = crate::util::test_log::capture();
+        log_heartbeat_success("127.0.0.1:8081", "test_client");
+        assert!(logs.contains(
+            "DEBUG",
+            "Send heartbeat successfully, endpoints=127.0.0.1:8081, clientId=test_client"
+        ));
+        assert!(!logs.any_at("INFO"));
+    }
+
+    /// Deliberate difference from Java, which logs every fetch and every refresh round at
+    /// INFO: a route fetch is only logged at INFO when the route changed, otherwise the 30s
+    /// refresh floods the log with the full, unchanged route.
+    #[tokio::test]
+    async fn route_fetch_is_logged_at_info_only_when_the_route_changed() {
+        let (logs, _guard) = crate::util::test_log::capture();
+        let client = new_client_for_test();
+        let fetched = "Fetch topic route successfully, clientId=test_client, topic=DefaultCluster";
+
+        let mut mock = session::MockRPCClient::new();
+        mock.expect_query_route()
+            .times(2)
+            .returning(|_| Box::pin(futures::future::ready(new_topic_route_response())));
+        client
+            .route_manager
+            .topic_route_inner(&mut mock, "DefaultCluster")
+            .await
+            .unwrap();
+        assert_eq!(1, logs.count("INFO", fetched));
+
+        // Refresh with the same route.
+        client
+            .route_manager
+            .sync_route_data(&mut mock)
+            .await
+            .unwrap();
+        assert_eq!(1, logs.count("INFO", fetched));
+        assert_eq!(1, logs.count("DEBUG", fetched));
+        assert!(logs.contains(
+            "DEBUG",
+            "Start to update route cache for a new round, clientId=test_client"
+        ));
+        assert!(!logs.contains("INFO", "Start to update route cache"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1197,6 +1934,29 @@ pub(crate) mod tests {
         assert!(result.is_ok());
     }
 
+    // Reference Java: SubscriptionLoadBalancer / PublishingLoadBalancer start round-robin at a
+    // random index, so that clients do not all start with the same queue.
+    #[tokio::test]
+    async fn client_query_route_starts_at_random_index() {
+        let client = new_client_for_test();
+        let mut indexes = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let mut mock = session::MockRPCClient::new();
+            mock.expect_query_route()
+                .return_once(|_| Box::pin(futures::future::ready(new_topic_route_response())));
+            let route = TopicRouteManager::query_topic_route(
+                &mut mock,
+                client.route_manager.namespace.clone(),
+                client.route_manager.access_endpoints.clone(),
+                "DefaultCluster",
+            )
+            .await
+            .unwrap();
+            indexes.insert(route.index.load(Ordering::Relaxed));
+        }
+        assert!(indexes.len() > 1, "start indexes: {indexes:?}");
+    }
+
     #[tokio::test]
     async fn client_update_same_route() {
         let client = new_client_for_test();
@@ -1213,7 +1973,7 @@ pub(crate) mod tests {
 
         let route = result.unwrap();
         assert!(!route.queue.is_empty());
-        route.index.fetch_add(1, Ordering::Relaxed);
+        let index = route.index.fetch_add(1, Ordering::Relaxed) + 1;
 
         let topic = &route.queue[0].topic;
         assert!(topic.is_some());
@@ -1233,7 +1993,7 @@ pub(crate) mod tests {
         assert!(result2.is_ok());
 
         let route2 = result2.unwrap();
-        assert_eq!(1, route2.index.load(Ordering::Relaxed));
+        assert_eq!(index, route2.index.load(Ordering::Relaxed));
     }
     #[tokio::test]
     async fn client_heartbeat() {
@@ -1372,10 +2132,70 @@ pub(crate) mod tests {
                 "receipt_handle".to_string(),
                 prost_types::Duration::default(),
                 "message_id".to_string(),
+                None,
             )
             .await;
         assert!(change_invisible_duration_result.is_ok());
         assert_eq!(change_invisible_duration_result.unwrap(), "receipt_handle");
+    }
+
+    async fn change_invisible_duration_request(
+        client_type: ClientType,
+        lite_topic: Option<String>,
+    ) -> ChangeInvisibleDurationRequest {
+        let captured = Arc::new(Mutex::new(None));
+        let captured_in_mock = Arc::clone(&captured);
+        let mut mock = session::MockRPCClient::new();
+        mock.expect_change_invisible_duration()
+            .return_once(move |request| {
+                captured_in_mock.lock().replace(request);
+                Box::pin(futures::future::ready(Ok(
+                    ChangeInvisibleDurationResponse {
+                        status: Some(Status {
+                            code: Code::Ok as i32,
+                            message: "Success".to_string(),
+                        }),
+                        receipt_handle: "receipt_handle".to_string(),
+                    },
+                )))
+            });
+        let mut client = new_client_for_test();
+        client.option.client_type = client_type;
+        client
+            .change_invisible_duration_inner(
+                mock,
+                "test_topic".to_string(),
+                "receipt_handle".to_string(),
+                prost_types::Duration::default(),
+                "message_id".to_string(),
+                lite_topic,
+            )
+            .await
+            .unwrap();
+        let request = captured.lock().take();
+        request.unwrap()
+    }
+
+    // Reference Java: ConsumerImpl#wrapChangeInvisibleDuration sets suspend=true when a lite
+    // consumer changes the invisible duration of a lite message (LiteSimpleConsumer).
+    #[tokio::test]
+    async fn client_change_invisible_duration_of_lite_message_suspends() {
+        let request = change_invisible_duration_request(
+            ClientType::LiteSimpleConsumer,
+            Some("lite-a".to_string()),
+        )
+        .await;
+        assert_eq!(request.lite_topic.as_deref(), Some("lite-a"));
+        assert_eq!(request.suspend, Some(true));
+    }
+
+    #[tokio::test]
+    async fn client_change_invisible_duration_of_normal_message_does_not_suspend() {
+        let request = change_invisible_duration_request(ClientType::SimpleConsumer, None).await;
+        assert_eq!(request.lite_topic, None);
+        assert_eq!(request.suspend, None);
+        let request = change_invisible_duration_request(ClientType::LiteSimpleConsumer, None).await;
+        assert_eq!(request.suspend, None);
     }
 
     #[tokio::test]
@@ -1465,9 +2285,10 @@ pub(crate) mod tests {
         let _m = MTX.lock();
 
         let context = MockSession::new_context();
-        context.expect().returning(|_, _, _| {
+        context.expect().returning(|_, _, _, _| {
             let mut session = MockSession::default();
             session.expect_start().returning(|_, _| Ok(()));
+            session.expect_set_stream_closed_tx().returning(|_| ());
             session
                 .expect_shadow_session()
                 .returning(|| MockSession::default());
@@ -1501,9 +2322,10 @@ pub(crate) mod tests {
         let _m = MTX.lock();
 
         let context = MockSession::new_context();
-        context.expect().returning(|_, _, _| {
+        context.expect().returning(|_, _, _, _| {
             let mut session = MockSession::default();
             session.expect_start().returning(|_, _| Ok(()));
+            session.expect_set_stream_closed_tx().returning(|_| ());
             session
                 .expect_shadow_session()
                 .returning(|| MockSession::default());
@@ -1546,5 +2368,305 @@ pub(crate) mod tests {
         // Clone should also be lite consumer
         let cloned_client = original_client.clone_for_lite_consumer();
         assert!(cloned_client.is_lite_consumer());
+    }
+
+    #[tokio::test]
+    async fn test_evict_session() {
+        let session_manager = new_session_manager();
+        session_manager
+            .session_map
+            .lock()
+            .await
+            .insert("endpoint_a".to_string(), mock_session(true));
+
+        assert!(session_manager.evict_session("endpoint_a").await);
+        assert!(session_manager.session_map.lock().await.is_empty());
+
+        // Evicting an unknown endpoint is a no-op.
+        assert!(!session_manager.evict_session("endpoint_a").await);
+    }
+
+    #[tokio::test]
+    async fn test_clear_dead_and_idle_sessions() {
+        let session_manager = new_session_manager();
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            // Healthy session: kept.
+            session_map.insert("healthy".to_string(), mock_session(true));
+            // Lost its telemetry stream: dropped.
+            session_map.insert("dead".to_string(), mock_session(false));
+        }
+
+        session_manager.clear_dead_and_idle_sessions().await;
+
+        let session_map = session_manager.session_map.lock().await;
+        assert_eq!(session_map.len(), 1);
+        assert!(session_map.contains_key("healthy"));
+    }
+
+    #[tokio::test]
+    async fn test_clear_idle_sessions() {
+        let session_manager = new_session_manager();
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            session.expect_is_started().return_const(true);
+            session.expect_is_healthy().return_const(true);
+            session
+                .expect_idle_duration()
+                .return_const(SESSION_MAX_IDLE_DURATION + std::time::Duration::from_secs(1));
+            session.expect_shutdown().returning(|| ());
+            session_map.insert("idle".to_string(), session);
+        }
+
+        session_manager.clear_dead_and_idle_sessions().await;
+
+        assert!(session_manager.session_map.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_sync_settings_rebuilds_stream_on_registered_session() {
+        let session_manager = new_session_manager();
+        let rebuilt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            // The stream is gone, so the settings sync must re-establish it...
+            session.expect_is_started().return_const(false);
+            session.expect_is_healthy().return_const(false);
+            let counter = Arc::clone(&rebuilt);
+            session.expect_update_settings().returning(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+            session.expect_shutdown().returning(|| ());
+            session_map.insert("endpoint_a".to_string(), session);
+        }
+
+        session_manager
+            .sync_settings(&TelemetryCommand::default())
+            .await;
+
+        // ... and it must have been rebuilt exactly once, on the registered session rather
+        // than on a throw-away shadow copy.
+        assert_eq!(
+            rebuilt.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "settings sync should rebuild the stream of the registered session once"
+        );
+        // A session whose stream was restored successfully stays registered.
+        assert_eq!(session_manager.session_map.lock().await.len(), 1);
+    }
+
+    /// The stream check runs much more often than the settings sync, so it must only rebuild
+    /// broken streams: pushing settings to healthy sessions is the job of the settings sync,
+    /// which runs as rarely as Java's `ClientManagerImpl#SYNC_SETTINGS_PERIOD`.
+    #[tokio::test]
+    async fn test_recover_broken_streams_skips_healthy_sessions() {
+        let session_manager = new_session_manager();
+        let rebuilt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut healthy = MockSession::default();
+            healthy.expect_is_started().return_const(true);
+            healthy.expect_update_settings().never();
+            session_map.insert("healthy".to_string(), healthy);
+
+            let mut broken = MockSession::default();
+            broken.expect_is_started().return_const(false);
+            let counter = Arc::clone(&rebuilt);
+            broken
+                .expect_update_settings()
+                .times(1)
+                .returning(move |_| {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                });
+            session_map.insert("broken".to_string(), broken);
+        }
+
+        session_manager
+            .recover_broken_streams(&TelemetryCommand::default())
+            .await;
+
+        assert_eq!(rebuilt.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(session_manager.session_map.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_recover_broken_streams_evicts_unrecoverable_session() {
+        let session_manager = new_session_manager();
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            session.expect_is_started().return_const(false);
+            session.expect_update_settings().returning(|_| {
+                Err(ClientError::new(
+                    ErrorKind::ServerUnavailable,
+                    "server unavailable",
+                    "test.recover_broken_streams",
+                ))
+            });
+            session.expect_shutdown().returning(|| ());
+            session_map.insert("endpoint_a".to_string(), session);
+        }
+
+        session_manager
+            .recover_broken_streams(&TelemetryCommand::default())
+            .await;
+
+        assert!(session_manager.session_map.lock().await.is_empty());
+    }
+
+    /// Keep the settings sync on Java's schedule, and the stream check on the cadence the
+    /// recovery used to rely on.
+    #[test]
+    fn settings_sync_and_stream_check_intervals() {
+        assert_eq!(SYNC_SETTINGS_DELAY, std::time::Duration::from_secs(1));
+        assert_eq!(SYNC_SETTINGS_PERIOD, std::time::Duration::from_secs(5 * 60));
+        assert_eq!(STREAM_CHECK_INTERVAL, std::time::Duration::from_secs(30));
+        // Deliberately shorter than Java's 30s, see `ROUTE_SYNC_INTERVAL`.
+        assert_eq!(ROUTE_SYNC_INTERVAL, std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn test_sync_settings_evicts_unrecoverable_session() {
+        let session_manager = new_session_manager();
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            session.expect_is_started().return_const(false);
+            session.expect_is_healthy().return_const(false);
+            session.expect_update_settings().returning(|_| {
+                Err(ClientError::new(
+                    ErrorKind::ServerUnavailable,
+                    "server unavailable",
+                    "test.sync_settings",
+                ))
+            });
+            session.expect_shutdown().returning(|| ());
+            session_map.insert("endpoint_a".to_string(), session);
+        }
+
+        session_manager
+            .sync_settings(&TelemetryCommand::default())
+            .await;
+
+        // A dead endpoint must not be kept around: it would fail again on every cycle.
+        assert!(session_manager.session_map.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_session_rebuilds_stream_on_registered_session() {
+        let session_manager = new_session_manager();
+        let reconnected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            let counter = Arc::clone(&reconnected);
+            session.expect_reconnect().returning(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            });
+            session_map.insert("endpoint_a".to_string(), session);
+        }
+
+        session_manager
+            .reconnect_session("endpoint_a", &TelemetryCommand::default())
+            .await
+            .unwrap();
+
+        // The stream was rebuilt on the registered session, which stayed in the map.
+        assert_eq!(
+            reconnected.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reconnect should re-establish the stream of the registered session"
+        );
+        assert_eq!(session_manager.session_map.lock().await.len(), 1);
+        assert!(
+            session_manager
+                .reconnect_session("endpoint_a", &TelemetryCommand::default())
+                .await
+                .unwrap(),
+            "a re-established stream must be reported as restored"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_session_keeps_session_that_cannot_be_restored() {
+        let session_manager = new_session_manager();
+        {
+            let mut session_map = session_manager.session_map.lock().await;
+            let mut session = MockSession::default();
+            session.expect_reconnect().returning(|_| {
+                Err(ClientError::new(
+                    ErrorKind::ServerUnavailable,
+                    "server unavailable",
+                    "test.reconnect_session",
+                ))
+            });
+            session_map.insert("endpoint_a".to_string(), session);
+        }
+
+        assert!(session_manager
+            .reconnect_session("endpoint_a", &TelemetryCommand::default())
+            .await
+            .is_err());
+
+        // The session must stay registered: the reconnect retry loop keeps driving
+        // recovery on it, which is the only driver an idle client has while the server is
+        // unavailable.
+        assert_eq!(session_manager.session_map.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_session_rebuilds_missing_session() {
+        let _m = MTX.lock();
+
+        let session_manager = new_session_manager();
+        let (tx, _rx) = mpsc::channel(16);
+        session_manager.set_telemetry_command_channel(tx);
+        let created: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let context = MockSession::new_context();
+        let recorded = Arc::clone(&created);
+        context.expect().returning(move |endpoints, _, _, _| {
+            recorded.lock().push(endpoints.endpoint_url().to_string());
+            let mut session = MockSession::default();
+            session.expect_start().returning(|_, _| Ok(()));
+            session.expect_set_stream_closed_tx().returning(|_| ());
+            session
+                .expect_shadow_session()
+                .returning(|| MockSession::default());
+            Ok(session)
+        });
+
+        // A session that was evicted or reaped meanwhile must be rebuilt against the peer
+        // that is being reconnected, not against the access endpoint. Rebuilding the access
+        // session used to report Ok(true) for a peer that had no stream left, so the
+        // reconnect retry loop stopped as if it had restored the connection. The peer here
+        // deliberately differs from the default access_url (localhost:8081).
+        let peer = "127.0.0.1:9999";
+        let restored = session_manager
+            .reconnect_session(peer, &TelemetryCommand::default())
+            .await
+            .unwrap();
+        assert!(
+            restored,
+            "the rebuilt peer stream must be reported as restored"
+        );
+        assert_eq!(created.lock().as_slice(), &[peer.to_string()]);
+        let keys: Vec<String> = session_manager
+            .session_map
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            vec![peer.to_string()],
+            "the session must be registered under the reconnected peer"
+        );
     }
 }

@@ -39,7 +39,7 @@ import {
 import {
   ExponentialBackoffRetryPolicy,
 } from '../retry';
-import { StatusChecker, TooManyRequestsException } from '../exception';
+import { InternalErrorException, StatusChecker, TooManyRequestsException } from '../exception';
 import { BaseClient, BaseClientOptions, Settings } from '../client';
 import { PublishingMessage, MessageOptions, MessageView, Message } from '../message';
 import { PublishingSettings } from './PublishingSettings';
@@ -48,8 +48,22 @@ import { PublishingLoadBalancer } from './PublishingLoadBalancer';
 import { SendReceipt } from './SendReceipt';
 import { Transaction } from './Transaction';
 import { createResource } from '../util';
+import { getRequestId } from '../util/rpcContext';
 import { RecallReceipt } from './RecallReceipt';
 import { RecallMessageRequest } from '../../proto/apache/rocketmq/v2/service_pb';
+import {
+  Attribute,
+  AttributeKey,
+  GeneralMessage,
+  MessageHookPoints,
+  MessageHookPointsStatus,
+  MessageInterceptorContextImpl,
+} from '../hook';
+
+// Context keys exposed to SEND interceptors, mirroring the Java ProducerImpl keys.
+export const MESSAGE_TYPE_CONTEXT_KEY = AttributeKey.create<MessageType>('messageType');
+export const SEND_RECEIPTS_CONTEXT_KEY = AttributeKey.create<SendReceipt[]>('sendReceipts');
+export const SEND_EXCEPTION_CONTEXT_KEY = AttributeKey.create<unknown>('sendException');
 
 export interface ProducerOptions extends BaseClientOptions {
   topic?: string | string[];
@@ -63,7 +77,10 @@ export class Producer extends BaseClient {
   #publishingRouteDataCache = new Map<string, PublishingLoadBalancer>();
 
   constructor(options: ProducerOptions) {
-    if (!options.topics && options.topic) {
+    if (options.maxAttempts !== undefined && (!Number.isInteger(options.maxAttempts) || options.maxAttempts <= 0)) {
+      throw new TypeError('maxAttempts should be a positive integer');
+    }
+    if (options.topics === undefined && options.topic !== undefined) {
       options.topics = Array.isArray(options.topic) ? options.topic : [ options.topic ];
     }
     super(options);
@@ -98,7 +115,7 @@ export class Producer extends BaseClient {
       this.logger.error('Unable to begin a transaction because producer is not running, clientId=%s', this.clientId);
       throw new Error('Producer is not running now');
     }
-    return new Transaction(this);
+    return new Transaction(this, this.logger);
   }
 
   async endTransaction(endpoints: Endpoints, message: Message, messageId: string,
@@ -114,17 +131,36 @@ export class Producer extends BaseClient {
       .setTopic(createResource(message.topic).setResourceNamespace(this.namespace))
       .setResolution(resolution)
       .setSource(source);
-    const response = await this.rpcClientManager.endTransaction(endpoints, request, this.requestTimeout);
-    StatusChecker.check(response.getStatus()?.toObject());
+    // COMMIT_TRANSACTION / ROLLBACK_TRANSACTION hook point, mirroring Java ProducerImpl#endTransaction.
+    const messageHookPoints = resolution === TransactionResolution.COMMIT ?
+      MessageHookPoints.COMMIT_TRANSACTION : MessageHookPoints.ROLLBACK_TRANSACTION;
+    const context = new MessageInterceptorContextImpl(messageHookPoints);
+    const generalMessages: GeneralMessage[] = [ message ];
+    this.doBefore(context, generalMessages);
+    try {
+      const response = await this.rpcClientManager.endTransaction(endpoints, request, this.requestTimeout);
+      const statusObj = response.getStatus()?.toObject();
+      const hookStatus = statusObj?.code === Code.OK ? MessageHookPointsStatus.OK : MessageHookPointsStatus.ERROR;
+      StatusChecker.check(statusObj, getRequestId(response));
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, hookStatus), generalMessages);
 
-    this.logger.debug?.('End transaction successfully, messageId=%s, transactionId=%s, resolution=%s, source=%s, clientId=%s',
-      messageId, transactionId, resolutionStr, sourceStr, this.clientId);
+      this.logger.debug?.('End transaction successfully, messageId=%s, transactionId=%s, resolution=%s, source=%s, clientId=%s',
+        messageId, transactionId, resolutionStr, sourceStr, this.clientId);
+    } catch (err) {
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR), generalMessages);
+      throw err;
+    }
   }
 
   async onRecoverOrphanedTransactionCommand(endpoints: Endpoints, command: RecoverOrphanedTransactionCommand) {
     const transactionId = command.getTransactionId();
-    const messagePB = command.getMessage()!;
-    const messageId = messagePB.getSystemProperties()!.getMessageId();
+    const messagePB = command.getMessage();
+    const messageId = messagePB?.getSystemProperties()?.getMessageId();
+    if (!messagePB) {
+      this.logger.error('[Bug] Orphaned transaction message is absent, ignore it, transactionId=%s, endpoints=%s, clientId=%s',
+        transactionId, endpoints, this.clientId);
+      return;
+    }
     if (!this.#checker) {
       this.logger.error('No transaction checker registered, ignore it, messageId=%s, transactionId=%s, endpoints=%s, clientId=%s',
         messageId, transactionId, endpoints, this.clientId);
@@ -145,7 +181,7 @@ export class Producer extends BaseClient {
         return;
       }
       // Use SOURCE_SERVER_CHECK for transaction recovery
-      await this.endTransaction(endpoints, messageView, messageId, transactionId, resolution,
+      await this.endTransaction(endpoints, messageView, messageView.messageId, transactionId, resolution,
         TransactionSource.SOURCE_SERVER_CHECK);
       this.logger.info('Recover orphaned transaction message success, transactionId=%s, resolution=%s, messageId=%s, clientId=%s',
         transactionId, resolution, messageId, this.clientId);
@@ -180,14 +216,17 @@ export class Producer extends BaseClient {
 
   async send(message: MessageOptions, transaction?: Transaction) {
     if (!transaction) {
-      const sendReceipts = await this.#send([ message ], false);
+      this.#checkRunning();
+      const sendReceipts = await this.#send([ new PublishingMessage(message, this.#publishingSettings, false) ]);
       return sendReceipts[0];
     }
 
     // Send transactional message
     try {
+      // Send the transaction's message instance so SEND and COMMIT/ROLLBACK hooks observe the same messageId.
       const publishingMessage = transaction.tryAddMessage(message);
-      const sendReceipts = await this.#send([ message ], true);
+      this.#checkRunning();
+      const sendReceipts = await this.#send([ publishingMessage ]);
       const sendReceipt = sendReceipts[0];
       transaction.tryAddReceipt(publishingMessage, sendReceipt);
       return sendReceipt;
@@ -197,19 +236,16 @@ export class Producer extends BaseClient {
     }
   }
 
-  async #send(messages: MessageOptions[], txEnabled: boolean) {
+  #checkRunning() {
     // Check producer status before message publishing
     if (!this.isRunning()) {
       this.logger.error('Unable to send message because producer is not running, clientId=%s', this.clientId);
       throw new Error('Producer is not running now');
     }
+  }
 
-    const pubMessages: PublishingMessage[] = [];
-    const topics = new Set<string>();
-    for (const message of messages) {
-      pubMessages.push(new PublishingMessage(message, this.#publishingSettings, txEnabled));
-      topics.add(message.topic);
-    }
+  async #send(pubMessages: PublishingMessage[]) {
+    const topics = new Set(pubMessages.map(m => m.topic));
     if (topics.size > 1) {
       throw new TypeError(`Messages to send have different topics=${JSON.stringify(Array.from(topics))}`);
     }
@@ -277,23 +313,25 @@ export class Producer extends BaseClient {
     const endpoints = mq.broker.endpoints;
     const maxAttempts = this.#getRetryPolicy().getMaxAttempts();
     const request = this.#wrapSendMessageRequest(messages, mq);
+    // SEND hook point per attempt, mirroring Java ProducerImpl#send0.
+    const generalMessages = messages as unknown as GeneralMessage[];
+    const context = new MessageInterceptorContextImpl(MessageHookPoints.SEND);
+    context.putAttribute(MESSAGE_TYPE_CONTEXT_KEY, Attribute.create(messageType));
+    this.doBefore(context, generalMessages);
     let sendReceipts: SendReceipt[] = [];
     try {
       const response = await this.rpcClientManager.sendMessage(endpoints, request, this.requestTimeout);
       sendReceipts = SendReceipt.processResponseInvocation(mq, response);
     } catch (err) {
+      const context0 = MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR);
+      context0.putAttribute(SEND_EXCEPTION_CONTEXT_KEY, Attribute.create(err));
+      this.doAfter(context0, generalMessages);
       const messageIds = messages.map(m => m.messageId);
       // Isolate endpoints because of sending failure
       this.#isolate(endpoints);
       if (attempt >= maxAttempts) {
         // No more attempts
         this.logger.error('Failed to send message(s) finally, run out of attempt times, maxAttempts=%d, attempt=%d, topic=%s, messageId(s)=%s, endpoints=%s, clientId=%s, error=%s',
-          maxAttempts, attempt, topic, messageIds, endpoints, this.clientId, err);
-        throw err;
-      }
-      // No more attempts for transactional message
-      if (messageType === MessageType.TRANSACTION) {
-        this.logger.error('Failed to send transactional message finally, maxAttempts=%d, attempt=%d, topic=%s, messageId(s)=%s, endpoints=%s, clientId=%s, error=%s',
           maxAttempts, attempt, topic, messageIds, endpoints, this.clientId, err);
         throw err;
       }
@@ -312,6 +350,18 @@ export class Producer extends BaseClient {
       return this.#send0(topic, messageType, candidates, messages, nextAttempt);
     }
 
+    // Should never reach here.
+    if (sendReceipts.length !== messages.length) {
+      const err = new InternalErrorException(Code.INTERNAL_ERROR, '[Bug] due to an unknown reason from remote, received ' +
+        `send receipt's quantity ${sendReceipts.length} is not equal to sent message's quantity ${messages.length}`);
+      const context0 = MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR);
+      context0.putAttribute(SEND_EXCEPTION_CONTEXT_KEY, Attribute.create(err));
+      this.doAfter(context0, generalMessages);
+      throw err;
+    }
+    const context0 = MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.OK);
+    context0.putAttribute(SEND_RECEIPTS_CONTEXT_KEY, Attribute.create(sendReceipts));
+    this.doAfter(context0, generalMessages);
     // Resend message(s) successfully
     if (attempt > 1) {
       const messageIds = sendReceipts.map(r => r.messageId);
@@ -331,9 +381,22 @@ export class Producer extends BaseClient {
     let loadBalancer = this.#publishingRouteDataCache.get(topic);
     if (!loadBalancer) {
       const topicRouteData = await this.getRouteData(topic);
-      loadBalancer = this.#updatePublishingLoadBalancer(topic, topicRouteData);
+      // A fresh route fetch has already built the load balancer in onTopicRouteDataUpdate.
+      loadBalancer = this.#publishingRouteDataCache.get(topic) ??
+        this.#updatePublishingLoadBalancer(topic, topicRouteData);
     }
     return loadBalancer;
+  }
+
+  protected onTopicRouteDataUpdate(topic: string, topicRouteData: TopicRouteData) {
+    try {
+      this.#updatePublishingLoadBalancer(topic, topicRouteData);
+    } catch (err) {
+      // Keep the previous load balancer so that a route without writable queues fails neither the route refresh
+      // of other topics nor the startup; sending to such a topic still fails when no load balancer exists.
+      this.logger.error('Failed to update publishing load balancer, topic=%s, clientId=%s, error=%s',
+        topic, this.clientId, err);
+    }
   }
 
   #updatePublishingLoadBalancer(topic: string, topicRouteData: TopicRouteData) {
@@ -366,6 +429,7 @@ export class Producer extends BaseClient {
    * @param recallHandle - A unique handle to identify the message to recall (obtained from SendReceipt).
    * @return Promise resolving to RecallReceipt containing the recalled message ID.
    * @throws Error if producer is not running or recall handle is invalid.
+   * @throws ClientException subclass mapped from the response status if the remote fails to recall the message.
    */
   async recallMessage(topic: string, recallHandle: string): Promise<RecallReceipt> {
     if (!this.isRunning()) {
@@ -392,17 +456,9 @@ export class Producer extends BaseClient {
       .setRecallHandle(recallHandle);
 
     const response = await this.rpcClientManager.recallMessage(this.endpoints, request, this.requestTimeout);
-    const status = response.getStatus();
-    if (!status) {
-      throw new Error('Recall message response status is null');
-    }
-
-    // Check status code
-    const statusCode = status.getCode();
-    if (statusCode !== Code.OK) {
-      const errorMessage = status.getMessage() || 'Unknown error';
-      throw new Error(`Failed to recall message: ${errorMessage} (code: ${statusCode})`);
-    }
+    // StatusChecker surfaces a missing status as InternalErrorException and MESSAGE_NOT_FOUND as
+    // NotFoundException, as Java does.
+    StatusChecker.check(response.getStatus()?.toObject(), getRequestId(response));
 
     const messageId = response.getMessageId();
     const receipt = new RecallReceipt(messageId);

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { Message, Status } from '../../proto/apache/rocketmq/v2/definition_pb';
+import { Code, Message, Status } from '../../proto/apache/rocketmq/v2/definition_pb';
 import {
   AckMessageRequest,
   ChangeInvisibleDurationRequest,
@@ -25,8 +25,16 @@ import { ClientType } from '../../proto/apache/rocketmq/v2/definition_pb';
 import { MessageView } from '../message';
 import { MessageQueue } from '../route';
 import { StatusChecker } from '../exception';
+import { checkReceiveStatus } from '../exception/receiveStatus';
+import { getRequestId } from '../util/rpcContext';
 import { BaseClient, BaseClientOptions } from '../client';
 import { createDuration, createResource } from '../util';
+import {
+  GeneralMessage,
+  MessageHookPoints,
+  MessageHookPointsStatus,
+  MessageInterceptorContextImpl,
+} from '../hook';
 import { FilterExpression } from './FilterExpression';
 
 export interface ConsumerOptions extends BaseClientOptions {
@@ -44,7 +52,7 @@ export abstract class Consumer extends BaseClient {
   protected wrapReceiveMessageRequest(batchSize: number, mq: MessageQueue,
     filterExpression: FilterExpression, invisibleDuration: number, longPollingTimeout: number) {
     return new ReceiveMessageRequest()
-      .setGroup(createResource(this.consumerGroup))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
       .setMessageQueue(mq.toProtobuf())
       .setFilterExpression(filterExpression.toProtobuf())
       .setLongPollingTimeout(createDuration(longPollingTimeout))
@@ -58,9 +66,15 @@ export abstract class Consumer extends BaseClient {
     const timeout = this.requestTimeout + awaitDuration;
     let status: Status.AsObject | undefined;
 
+    // RECEIVE hook point, mirroring Java ProcessQueueImpl: intercept before the
+    // RPC so that interceptors which count in-flight requests observe the real
+    // request, and carry this same context into doAfter.
+    const context = new MessageInterceptorContextImpl(MessageHookPoints.RECEIVE);
+    this.doBefore(context, []);
+
     try {
       this.logger.debug?.('Receiving messages from broker, topic=%s, endpoints=%s, batchSize=%d, clientId=%s',
-        request.getMessageQueue()?.getTopic()?.getName(), endpoints, request.getBatchSize(), (this as any).clientId);
+        request.getMessageQueue()?.getTopic()?.getName(), endpoints, request.getBatchSize(), this.clientId);
 
       const responses = await this.rpcClientManager.receiveMessage(endpoints, request, timeout);
       const messageList: Message[] = [];
@@ -78,23 +92,25 @@ export abstract class Consumer extends BaseClient {
             transportDeliveryTimestamp = response.getDeliveryTimestamp()?.toDate();
             break;
           default:
-            // this.logger.warn("[Bug] Not recognized content for receive message response, mq={}, " +
-            //                 "clientId={}, response={}", mq, clientId, response);
+            this.logger.warn('Not recognized content for receive message response, mq=%s, clientId=%s, response=%j',
+              mq, this.clientId, response.toObject());
         }
       }
 
-      StatusChecker.check(status);
+      checkReceiveStatus(status, getRequestId(responses));
 
       if (messageList.length > 0) {
         this.logger.debug?.('Received %d messages successfully, topic=%s, endpoints=%s, clientId=%s',
-          messageList.length, request.getMessageQueue()?.getTopic()?.getName(), endpoints, (this as any).clientId);
+          messageList.length, request.getMessageQueue()?.getTopic()?.getName(), endpoints, this.clientId);
       }
 
       const messages = messageList.map(message => new MessageView(message, mq, transportDeliveryTimestamp));
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.OK), messages);
       return messages;
     } catch (err) {
       this.logger.error('Failed to receive messages, topic=%s, endpoints=%s, clientId=%s, error=%s',
-        request.getMessageQueue()?.getTopic()?.getName(), endpoints, (this as any).clientId, err);
+        request.getMessageQueue()?.getTopic()?.getName(), endpoints, this.clientId, err);
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR), []);
       throw err;
     }
   }
@@ -102,48 +118,113 @@ export abstract class Consumer extends BaseClient {
   protected async ackMessage(messageView: MessageView) {
     const endpoints = messageView.endpoints;
     const request = new AckMessageRequest()
-      .setGroup(createResource(this.consumerGroup))
-      .setTopic(createResource(messageView.topic));
-    request.addEntries()
+      .setGroup(createResource(this.consumerGroup, this.namespace))
+      .setTopic(createResource(messageView.topic, this.namespace));
+    const entry = request.addEntries()
       .setMessageId(messageView.messageId)
       .setReceiptHandle(messageView.receiptHandle);
-    const res = await this.rpcClientManager.ackMessage(endpoints, request, this.requestTimeout);
-    // FIXME: handle fail ack
-    const response = res.toObject();
-    StatusChecker.check(response.status);
-    return response.entriesList;
+    if (this.isLiteConsumer() && messageView.liteTopic) {
+      entry.setLiteTopic(messageView.liteTopic);
+    }
+    // ACK hook point, mirroring Java ConsumerImpl#ackMessage.
+    const context = new MessageInterceptorContextImpl(MessageHookPoints.ACK);
+    const generalMessages = [ messageView ];
+    this.doBefore(context, generalMessages);
+    let hookStatus = MessageHookPointsStatus.OK;
+    try {
+      const res = await this.rpcClientManager.ackMessage(endpoints, request, this.requestTimeout);
+      const response = res.toObject();
+      hookStatus = response.status?.code === Code.OK ? MessageHookPointsStatus.OK : MessageHookPointsStatus.ERROR;
+      StatusChecker.check(response.status, getRequestId(res));
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, hookStatus), generalMessages);
+      return response.entriesList;
+    } catch (err) {
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR), generalMessages);
+      throw err;
+    }
   }
 
   protected async invisibleDuration(messageView: MessageView, invisibleDuration: number) {
     const request = new ChangeInvisibleDurationRequest()
-      .setGroup(createResource(this.consumerGroup))
-      .setTopic(createResource(messageView.topic))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
+      .setTopic(createResource(messageView.topic, this.namespace))
       .setReceiptHandle(messageView.receiptHandle)
       .setInvisibleDuration(createDuration(invisibleDuration))
       .setMessageId(messageView.messageId);
+    if (this.isLiteConsumer() && messageView.liteTopic) {
+      request.setLiteTopic(messageView.liteTopic);
+    }
 
-    const res = await this.rpcClientManager.changeInvisibleDuration(messageView.endpoints, request, this.requestTimeout);
-    const response = res.toObject();
-    StatusChecker.check(response.status);
-    return response.receiptHandle;
+    // CHANGE_INVISIBLE_DURATION hook point, mirroring Java ConsumerImpl#changeInvisibleDuration.
+    const context = new MessageInterceptorContextImpl(MessageHookPoints.CHANGE_INVISIBLE_DURATION);
+    const generalMessages = [ messageView ];
+    this.doBefore(context, generalMessages);
+    let hookStatus = MessageHookPointsStatus.OK;
+    try {
+      const res = await this.rpcClientManager.changeInvisibleDuration(messageView.endpoints, request, this.requestTimeout);
+      const response = res.toObject();
+      hookStatus = response.status?.code === Code.OK ? MessageHookPointsStatus.OK : MessageHookPointsStatus.ERROR;
+      StatusChecker.check(response.status, getRequestId(res));
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, hookStatus), generalMessages);
+      return response.receiptHandle;
+    } catch (err) {
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR), generalMessages);
+      throw err;
+    }
   }
 
   /**
-   * Expose public methods for ProcessQueue to access RPC operations
+   * Expose public methods for ProcessQueue to access RPC operations. Each attempt
+   * — including retries driven by ProcessQueue — triggers the matching hook point,
+   * so PushConsumer and SimpleConsumer observability stays consistent.
    */
-  async ackMessageViaRpc(endpoints: any, request: AckMessageRequest, timeout: number) {
-    const res = await this.rpcClientManager.ackMessage(endpoints, request, timeout);
-    return res;
+  async ackMessageViaRpc(endpoints: any, request: AckMessageRequest, timeout: number, messageView: MessageView) {
+    return this.#invokeWithHook(
+      MessageHookPoints.ACK,
+      messageView,
+      () => this.rpcClientManager.ackMessage(endpoints, request, timeout),
+    );
   }
 
-  async changeInvisibleDurationViaRpc(endpoints: any, request: ChangeInvisibleDurationRequest, timeout: number) {
-    const res = await this.rpcClientManager.changeInvisibleDuration(endpoints, request, timeout);
-    return res;
+  async changeInvisibleDurationViaRpc(endpoints: any, request: ChangeInvisibleDurationRequest, timeout: number,
+    messageView: MessageView) {
+    return this.#invokeWithHook(
+      MessageHookPoints.CHANGE_INVISIBLE_DURATION,
+      messageView,
+      () => this.rpcClientManager.changeInvisibleDuration(endpoints, request, timeout),
+    );
   }
 
-  async forwardMessageToDeadLetterQueueViaRpc(endpoints: any, request: any, timeout: number) {
-    const res = await this.rpcClientManager.forwardMessageToDeadLetterQueue(endpoints, request, timeout);
-    return res;
+  async #invokeWithHook<T extends { getStatus(): Status | undefined }>(hookPoint: MessageHookPoints,
+    messageView: MessageView,
+    rpc: () => Promise<T>): Promise<T> {
+    const context = new MessageInterceptorContextImpl(hookPoint);
+    const generalMessages: GeneralMessage[] = [ messageView ];
+    this.doBefore(context, generalMessages);
+    try {
+      const response = await rpc();
+      const hookStatus = response.getStatus()?.getCode() === Code.OK
+        ? MessageHookPointsStatus.OK : MessageHookPointsStatus.ERROR;
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, hookStatus), generalMessages);
+      return response;
+    } catch (err) {
+      this.doAfter(MessageInterceptorContextImpl.withStatus(context, MessageHookPointsStatus.ERROR), generalMessages);
+      throw err;
+    }
+  }
+
+  /**
+   * Forward the message to the dead letter queue, mirroring Java
+   * PushConsumerImpl#forwardMessageToDeadLetterQueue. The FORWARD_TO_DLQ hook
+   * point is triggered around every RPC attempt.
+   */
+  async forwardMessageToDeadLetterQueueViaRpc(endpoints: any, request: any, timeout: number,
+    messageView: MessageView) {
+    return this.#invokeWithHook(
+      MessageHookPoints.FORWARD_TO_DLQ,
+      messageView,
+      () => this.rpcClientManager.forwardMessageToDeadLetterQueue(endpoints, request, timeout),
+    );
   }
 
   /**
@@ -158,10 +239,10 @@ export abstract class Consumer extends BaseClient {
   /**
    * Check if this is a lite consumer.
    *
-   * @return true if this is a LITE_PUSH_CONSUMER
+   * @return true if this is a LITE_PUSH_CONSUMER or LITE_SIMPLE_CONSUMER
    */
   protected isLiteConsumer(): boolean {
-    const clientType = (this as any).getClientType?.();
-    return clientType === ClientType.LITE_PUSH_CONSUMER;
+    const clientType = this.getClientType();
+    return clientType === ClientType.LITE_PUSH_CONSUMER || clientType === ClientType.LITE_SIMPLE_CONSUMER;
   }
 }

@@ -29,6 +29,7 @@ import { MessageView } from '../message';
 import { Broker, MessageQueue, TopicRouteData } from '../route';
 import { MessageQueue as MessageQueuePB, Broker as BrokerPB } from '../../proto/apache/rocketmq/v2/definition_pb';
 import { StatusChecker } from '../exception';
+import { getRequestId } from '../util/rpcContext';
 import { RetryPolicy } from '../retry';
 import { createDuration, createResource } from '../util';
 import { Consumer, ConsumerOptions } from './Consumer';
@@ -38,12 +39,18 @@ import { ConsumeService } from './ConsumeService';
 import { StandardConsumeService } from './StandardConsumeService';
 import { FifoConsumeService } from './FifoConsumeService';
 import { ProcessQueue } from './ProcessQueue';
+import { PushConsumerGaugeObserver } from './PushConsumerGaugeObserver';
 import { Assignment } from './Assignment';
 import { Assignments } from './Assignments';
 import { MessageListener } from './MessageListener';
+import { InflightRequestCountInterceptor } from '../hook';
+import { GeneralMessage, MessageHookPoints, MessageInterceptorContext } from '../hook';
 
 const ASSIGNMENT_SCAN_SCHEDULE_DELAY = 1000;
 const ASSIGNMENT_SCAN_SCHEDULE_PERIOD = 5000;
+// The drain has no timeout, so report what it is still waiting for every few seconds.
+const CONSUMPTION_DRAIN_WARN_INTERVAL = 5000;
+const MAX_PENDING_MESSAGE_IDS_IN_LOG = 32;
 
 export interface PushConsumerOptions extends ConsumerOptions {
   subscriptions: Map<string/* topic */, FilterExpression | string>;
@@ -52,6 +59,17 @@ export interface PushConsumerOptions extends ConsumerOptions {
   maxCacheMessageSizeInBytes?: number;
   longPollingTimeout?: number;
   enableFifoConsumeAccelerator?: boolean;
+  /**
+   * Max number of business callbacks running concurrently on this consumer. Mirrors Java's
+   * consumptionThreadCount (default 20); further callbacks queue until one returns. In Node.js
+   * this bounds concurrent async callbacks rather than OS threads.
+   */
+  consumptionThreadCount?: number;
+  /**
+   * @deprecated Use {@link PushConsumerOptions#consumptionThreadCount} instead. Mutually exclusive
+   * with it; setting both throws.
+   */
+  consumeConcurrentlyMax?: number;
 }
 
 class ConsumeMetrics {
@@ -70,12 +88,38 @@ export class PushConsumer extends Consumer {
   readonly #maxCacheMessageSizeInBytes: number;
   readonly #enableFifoConsumeAccelerator: boolean;
   readonly #processQueueTable = new Map<string /* mq key */, { mq: MessageQueue; pq: ProcessQueue }>();
+  // Retain queues removed by rebalance or expiry until receives and settlements finish; drain and abort them on shutdown.
+  readonly #droppedProcessQueues = new Set<ProcessQueue>();
   readonly #metrics = new ConsumeMetrics();
+  readonly #inflightRequestCountInterceptor: InflightRequestCountInterceptor;
   #consumeService!: ConsumeService;
   #scanAssignmentTimer?: NodeJS.Timeout;
   #inflightReceiveRequestCount = 0;
+  // Set as the very first action of shutdown() so late callbacks (e.g. an
+  // assignment scan RPC in flight that settles after shutdown) can no longer
+  // create process queues and resurrect the receive loop.
+  #shuttingDown = false;
+  // Business callbacks in flight; shutdown waits for them without a timeout, mirroring the Java
+  // client awaiting its consumption executor.
+  readonly #pendingConsumption = new Set<MessageView>();
 
   constructor(options: PushConsumerOptions) {
+    if (!options.messageListener || typeof options.messageListener.consume !== 'function') {
+      throw new TypeError('messageListener must provide a consume function');
+    }
+    if (!(options.subscriptions instanceof Map) || options.subscriptions.size === 0) {
+      throw new TypeError('subscriptions must be a non-empty Map');
+    }
+    // Validate before super() so an invalid option never leaves the base client's timers behind.
+    if (options.consumptionThreadCount !== undefined && options.consumeConcurrentlyMax !== undefined) {
+      throw new Error('consumptionThreadCount and consumeConcurrentlyMax are mutually exclusive; '
+        + 'use consumptionThreadCount (consumeConcurrentlyMax is deprecated)');
+    }
+    const consumptionThreadCount = options.consumptionThreadCount ?? options.consumeConcurrentlyMax;
+    if (consumptionThreadCount !== undefined
+      && (!Number.isInteger(consumptionThreadCount) || consumptionThreadCount <= 0)) {
+      throw new Error(`consumptionThreadCount should be a positive integer, got ${consumptionThreadCount}`);
+    }
     options.topics = Array.from(options.subscriptions.keys());
     super(options);
 
@@ -88,13 +132,30 @@ export class PushConsumer extends Consumer {
     }
 
     this.#messageListener = options.messageListener;
-    this.#maxCacheMessageCount = options.maxCacheMessageCount ?? 1024;
+    // Mirrors the Java builders: 4096 for a push consumer, 1024 for a lite push consumer.
+    this.#maxCacheMessageCount = options.maxCacheMessageCount ?? (this.isLiteConsumer() ? 1024 : 4096);
     this.#maxCacheMessageSizeInBytes = options.maxCacheMessageSizeInBytes ?? 64 * 1024 * 1024;
     this.#enableFifoConsumeAccelerator = options.enableFifoConsumeAccelerator ?? false;
 
+    // Built-in interceptor tracking in-flight receive requests, mirroring Java PushConsumerImpl.
+    this.#inflightRequestCountInterceptor = new InflightRequestCountInterceptor();
+    this.addMessageInterceptor(this.#inflightRequestCountInterceptor);
+
+    // Register the consumer gauge observer so cached message count/bytes are
+    // exported to the broker. The provider reads the process-queue table lazily
+    // at scrape time, so registering here (before any queue exists) is safe.
+    this.clientMeterManager.setGaugeObserver(
+      new PushConsumerGaugeObserver(() => this.processQueues(), this.clientId, this.consumerGroup));
+
+    if (options.consumeConcurrentlyMax !== undefined) {
+      this.logger.warn('consumeConcurrentlyMax is deprecated and now bounds the business callbacks running '
+        + 'concurrently on the consumer, same as consumptionThreadCount; it no longer caps the in-flight '
+        + 'messages per process queue, clientId=%s', this.clientId);
+    }
     this.#pushSubscriptionSettings = new PushSubscriptionSettings(
       options.namespace, this.clientId, this.getClientType(), this.endpoints,
       this.consumerGroup, this.requestTimeout, this.#subscriptionExpressions,
+      options.longPollingTimeout, consumptionThreadCount,
     );
   }
 
@@ -116,6 +177,16 @@ export class PushConsumer extends Consumer {
         clearInterval(this.#scanAssignmentTimer);
         this.#scanAssignmentTimer = undefined;
       }
+      // Full shutdown before rethrowing, mirroring Java PushConsumerImpl#startUp
+      // (`shutDown(); throw t;`), so a failed startup never leaves base-client
+      // timers or telemetry sessions behind. Idempotent when super.startup()
+      // already cleaned up after its own failure.
+      try {
+        await this.shutdown();
+      } catch (cleanupError) {
+        this.logger.warn('Failed to clean up after the startup failure, clientId=%s, error=%s',
+          this.clientId, cleanupError instanceof Error ? cleanupError.message : String(cleanupError));
+      }
       throw err;
     }
   }
@@ -131,6 +202,7 @@ export class PushConsumer extends Consumer {
 
   async shutdown() {
     this.logger.info('Begin to shutdown the rocketmq push consumer, clientId=%s', this.clientId);
+    this.#shuttingDown = true;
     // Stop scanning assignments
     if (this.#scanAssignmentTimer) {
       clearInterval(this.#scanAssignmentTimer);
@@ -145,30 +217,58 @@ export class PushConsumer extends Consumer {
     // Wait for the inflight receive requests to be finished so that fetched messages can still be consumed
     this.logger.info('Waiting for the inflight receive requests to be finished, clientId=%s', this.clientId);
     await this.#waitForInflightReceiveRequestsFinished();
-    // Wait until every cached message has been consumed and settled (acked,
-    // redelivered or discarded), i.e. all consumption chains have quiesced
-    this.logger.info('Waiting for the cached messages to be consumed, clientId=%s', this.clientId);
-    await this.#waitForCachedMessagesConsumed();
-    // Reserve a short buffer for the ack/changeInvisibleDuration callbacks to be sent
-    await this.sleep(1000);
-    // Abort process queues and consume service, no more messages will be received or consumed
-    for (const { pq } of this.#processQueueTable.values()) {
-      pq.abort();
+    // Stop dispatching messages that arrive from now on; consumption and settlement in flight continue.
+    for (const pq of this.#settlingProcessQueues()) {
+      pq.stopDispatch();
     }
-    this.#processQueueTable.clear();
+    // Wait until every task submitted to the execution gate ran its business callback, including the
+    // ones queued for a permit, mirroring the Java client shutting down its consumption executor and
+    // awaiting it. A local retry still waiting out its delay has not been submitted yet and is not
+    // awaited here.
+    this.logger.info('Waiting for the dispatched messages to be consumed, clientId=%s', this.clientId);
+    await this.#waitForConsumptionFinished();
+    // No further dispatch is accepted; a task that still has not reached its business callback — queued
+    // for a permit or waiting out a local retry delay — is left for server redelivery.
     if (this.#consumeService) {
       this.logger.info('Shutting down consume service, clientId=%s', this.clientId);
       this.#consumeService.abort();
     }
-    await super.shutdown();
+    // Reserve a short buffer for the ack/changeInvisibleDuration callbacks to be sent
+    await this.sleep(1000);
+    try {
+      // Stop settlement retries before the RPC resources are released: a retry issued afterwards could
+      // never succeed and would keep spinning against a closed channel.
+      for (const pq of this.#settlingProcessQueues()) {
+        pq.stopSettlement();
+      }
+      await super.shutdown();
+    } finally {
+      this.#processQueueTable.clear();
+      this.#droppedProcessQueues.clear();
+    }
     this.logger.info('Push consumer has been shutdown successfully, clientId=%s', this.clientId);
   }
 
-  async #waitForCachedMessagesConsumed(): Promise<void> {
-    // Every received message is cached before consumption and evicted from
-    // the cache once its consumption chain settles, so empty caches on all
-    // process queues mean consumption has fully quiesced.
-    while ([ ...this.#processQueueTable.values() ].some(({ pq }) => pq.cachedMessagesCount() > 0)) {
+  async #waitForConsumptionFinished(): Promise<void> {
+    // Every business callback leaves the pending set once it returned and submitted its settlement, and
+    // the consume service reports the tasks accepted but still queued for a permit, so both empty
+    // means every task submitted to the execution gate has run. A local retry waiting out its delay
+    // has not been submitted yet and is not awaited. There is no timeout, mirroring the Java client
+    // awaiting its consumption executor; settlement retries in flight are not awaited.
+    // Poll in a macrotask: a permit is granted and its task leaves the queued set one microtask before
+    // the callback enters the pending set, so both are empty in between.
+    const startTime = Date.now();
+    let lastWarnTime = startTime;
+    while (this.#pendingConsumption.size > 0 || (this.#consumeService?.queuedTaskCount ?? 0) > 0) {
+      const now = Date.now();
+      if (now - lastWarnTime >= CONSUMPTION_DRAIN_WARN_INTERVAL) {
+        lastWarnTime = now;
+        const pendingMessageIds = Array.from(this.#pendingConsumption, messageView => messageView.messageId);
+        this.logger.warn('Still waiting for the dispatched messages to be consumed, clientId=%s, elapsed=%dms, '
+          + 'pendingMessages=%d, queuedTasks=%d, messageIds=%j', this.clientId, now - startTime,
+        pendingMessageIds.length, this.#consumeService?.queuedTaskCount ?? 0,
+        pendingMessageIds.slice(0, MAX_PENDING_MESSAGE_IDS_IN_LOG));
+      }
       await this.sleep(100);
     }
   }
@@ -204,12 +304,12 @@ export class PushConsumer extends Consumer {
   protected wrapHeartbeatRequest() {
     return new HeartbeatRequest()
       .setClientType(this.getClientType())
-      .setGroup(createResource(this.consumerGroup));
+      .setGroup(createResource(this.consumerGroup, this.namespace));
   }
 
   protected wrapNotifyClientTerminationRequest() {
     return new NotifyClientTerminationRequest()
-      .setGroup(createResource(this.consumerGroup));
+      .setGroup(createResource(this.consumerGroup, this.namespace));
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -217,11 +317,45 @@ export class PushConsumer extends Consumer {
     // No-op for push consumer; assignments are queried separately
   }
 
-  protected createConsumeService(): ConsumeService {
-    if (this.#pushSubscriptionSettings.isFifo()) {
-      return new FifoConsumeService(this.clientId, this.#messageListener, this.#enableFifoConsumeAccelerator);
+  /**
+   * Get the count of in-flight receive requests tracked by the built-in
+   * {@link InflightRequestCountInterceptor}, mirroring Java PushConsumerImpl.
+   */
+  protected getInflightReceiveRequestCountFromInterceptor(): number {
+    return this.#inflightRequestCountInterceptor.getInflightReceiveRequestCount();
+  }
+
+  override doBefore(context: MessageInterceptorContext, generalMessages: GeneralMessage[]) {
+    super.doBefore(context, generalMessages);
+    if (context.getMessageHookPoints() === MessageHookPoints.CONSUME) {
+      for (const message of generalMessages) {
+        this.#pendingConsumption.add(message as MessageView);
+      }
     }
-    return new StandardConsumeService(this.clientId, this.#messageListener);
+  }
+
+  override doAfter(context: MessageInterceptorContext, generalMessages: GeneralMessage[]) {
+    try {
+      super.doAfter(context, generalMessages);
+    } finally {
+      if (context.getMessageHookPoints() === MessageHookPoints.CONSUME) {
+        for (const message of generalMessages) {
+          this.#pendingConsumption.delete(message as MessageView);
+        }
+      }
+    }
+  }
+
+  protected createConsumeService(): ConsumeService {
+    // `this` implements MessageInterceptor (doBefore/doAfter delegating to the
+    // composited interceptor chain), mirroring Java PushConsumerImpl.
+    const consumptionThreadCount = this.#pushSubscriptionSettings.getConsumptionThreadCount();
+    if (this.#pushSubscriptionSettings.isFifo()) {
+      return new FifoConsumeService(this.clientId, this.#messageListener, this.#enableFifoConsumeAccelerator,
+        this, this.consumerGroup, this.logger, consumptionThreadCount);
+    }
+    return new StandardConsumeService(this.clientId, this.#messageListener, this, this.consumerGroup, this.logger,
+      consumptionThreadCount);
   }
 
   async subscribe(topic: string, filterExpression: FilterExpression) {
@@ -319,7 +453,7 @@ export class PushConsumer extends Consumer {
     attemptId?: string,
   ) {
     const request = new ReceiveMessageRequest()
-      .setGroup(createResource(this.consumerGroup))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
       .setMessageQueue(mq.toProtobuf())
       .setFilterExpression(filterExpression.toProtobuf())
       .setLongPollingTimeout(createDuration(longPollingTimeout))
@@ -342,8 +476,8 @@ export class PushConsumer extends Consumer {
 
   wrapAckMessageRequest(messageView: MessageView) {
     const request = new AckMessageRequest()
-      .setGroup(createResource(this.consumerGroup))
-      .setTopic(createResource(messageView.topic));
+      .setGroup(createResource(this.consumerGroup, this.namespace))
+      .setTopic(createResource(messageView.topic, this.namespace));
     const entry = request.addEntries()
       .setMessageId(messageView.messageId)
       .setReceiptHandle(messageView.receiptHandle);
@@ -358,8 +492,8 @@ export class PushConsumer extends Consumer {
 
   wrapChangeInvisibleDurationRequest(messageView: MessageView, invisibleDuration: number) {
     const request = new ChangeInvisibleDurationRequest()
-      .setGroup(createResource(this.consumerGroup))
-      .setTopic(createResource(messageView.topic))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
+      .setTopic(createResource(messageView.topic, this.namespace))
       .setReceiptHandle(messageView.receiptHandle)
       .setInvisibleDuration(createDuration(invisibleDuration))
       .setMessageId(messageView.messageId);
@@ -376,8 +510,8 @@ export class PushConsumer extends Consumer {
   wrapForwardMessageToDeadLetterQueueRequest(messageView: MessageView) {
     const retryPolicy = this.getRetryPolicy();
     const request = new ForwardMessageToDeadLetterQueueRequest()
-      .setGroup(createResource(this.consumerGroup))
-      .setTopic(createResource(messageView.topic))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
+      .setTopic(createResource(messageView.topic, this.namespace))
       .setReceiptHandle(messageView.receiptHandle)
       .setMessageId(messageView.messageId)
       .setDeliveryAttempt(messageView.deliveryAttempt ?? 0)
@@ -397,6 +531,14 @@ export class PushConsumer extends Consumer {
     return this.#processQueueTable.size;
   }
 
+  /**
+   * All live process queues, used by the consumer gauge observer to aggregate
+   * cached message count/bytes. Reads the private table lazily at scrape time.
+   */
+  processQueues(): ProcessQueue[] {
+    return [ ...this.#processQueueTable.values() ].map(entry => entry.pq);
+  }
+
   cacheMessageBytesThresholdPerQueue(): number {
     const size = this.getQueueSize();
     if (size <= 0) return 0;
@@ -413,6 +555,7 @@ export class PushConsumer extends Consumer {
 
   #scanAssignments() {
     try {
+      this.#pruneDroppedProcessQueues();
       this.logger.debug?.('Scanning assignments, clientId=%s, subscriptionCount=%d',
         this.clientId, this.#subscriptionExpressions.size);
       for (const [ topic, filterExpression ] of this.#subscriptionExpressions) {
@@ -456,15 +599,11 @@ export class PushConsumer extends Consumer {
 
   async #queryAssignment(topic: string): Promise<Assignments> {
     const topicRouteData = await this.getRouteData(topic);
-    const endpointsList = topicRouteData.getTotalEndpoints();
-    if (endpointsList.length === 0) {
-      throw new Error(`No endpoints available for topic=${topic}`);
-    }
-    const endpoints = endpointsList[0];
+    const endpoints = topicRouteData.pickEndpointsToQueryAssignments();
 
     const request = new QueryAssignmentRequest()
-      .setTopic(createResource(topic))
-      .setGroup(createResource(this.consumerGroup))
+      .setTopic(createResource(topic, this.namespace))
+      .setGroup(createResource(this.consumerGroup, this.namespace))
       .setEndpoints(this.endpoints.toProtobuf());
 
     const response = await this.rpcClientManager.queryAssignment(
@@ -474,7 +613,7 @@ export class PushConsumer extends Consumer {
     if (!status) {
       throw new Error('Missing status in query assignment response');
     }
-    StatusChecker.check(status.toObject());
+    StatusChecker.check(status.toObject(), getRequestId(response));
 
     const assignmentList = response.getAssignmentsList().map(assignment => {
       const mqPb = assignment.getMessageQueue()!;
@@ -486,6 +625,15 @@ export class PushConsumer extends Consumer {
   }
 
   #syncProcessQueue(topic: string, assignments: Assignments, filterExpression: FilterExpression) {
+    // An assignment scan RPC in flight when shutdown() started may settle
+    // after the process queue table has been dropped and cleared; creating
+    // queues there would resurrect an immortal receive loop with no lifecycle
+    // components left running.
+    if (this.#shuttingDown) {
+      this.logger.info('Ignore assignment sync because shutdown is in progress, topic=%s, clientId=%s',
+        topic, this.clientId);
+      return;
+    }
     const latestMqKeys = new Set<string>();
     for (const assignment of assignments.getAssignmentList()) {
       latestMqKeys.add(this.#mqKey(assignment.messageQueue));
@@ -537,7 +685,24 @@ export class PushConsumer extends Consumer {
     if (entry) {
       entry.pq.drop();
       this.#processQueueTable.delete(mqKey);
+      this.#pruneDroppedProcessQueues();
+      this.#droppedProcessQueues.add(entry.pq);
     }
+  }
+
+  #pruneDroppedProcessQueues() {
+    for (const pq of this.#droppedProcessQueues) {
+      if (pq.isDrained()) {
+        pq.abort();
+        this.#droppedProcessQueues.delete(pq);
+      }
+    }
+  }
+
+  // Include removed queues that still have in-flight receives or cached messages.
+  #settlingProcessQueues(): ProcessQueue[] {
+    this.#pruneDroppedProcessQueues();
+    return [ ...this.processQueues(), ...this.#droppedProcessQueues ];
   }
 
   #createProcessQueue(mq: MessageQueue, filterExpression: FilterExpression): ProcessQueue | null {
@@ -545,9 +710,13 @@ export class PushConsumer extends Consumer {
     if (this.#processQueueTable.has(mqKey)) {
       return null;
     }
-    const processQueue = new ProcessQueue(this, mq, filterExpression);
+    const processQueue = new ProcessQueue(this, mq, filterExpression, this.#processQueueContext());
     this.#processQueueTable.set(mqKey, { mq, pq: processQueue });
     return processQueue;
+  }
+
+  #processQueueContext() {
+    return { logger: this.logger, clientId: this.clientId, liteConsumer: this.isLiteConsumer() };
   }
 
   /**
@@ -560,6 +729,11 @@ export class PushConsumer extends Consumer {
    */
   protected createVirtualProcessQueueForLite(topic: string, filterExpression: FilterExpression) {
     // Validate parameters
+    if (this.#shuttingDown) {
+      this.logger.info('Ignore virtual process queue creation because shutdown is in progress, topic=%s, clientId=%s',
+        topic, this.clientId);
+      return;
+    }
     if (!topic || topic.trim().length === 0) {
       throw new Error('topic should not be blank');
     }
@@ -577,7 +751,7 @@ export class PushConsumer extends Consumer {
     // Create a virtual message queue with queueId=-1
     const virtualMqPb = new MessageQueuePB();
     virtualMqPb.setId(-1); // Virtual queue ID for Lite consumer
-    virtualMqPb.setTopic(createResource(topic));
+    virtualMqPb.setTopic(createResource(topic, this.namespace));
     virtualMqPb.setBroker(broker.toProtobuf());
     virtualMqPb.setPermission(Permission.READ);
     virtualMqPb.setAcceptMessageTypesList([ MessageType.LITE ]);
@@ -591,7 +765,7 @@ export class PushConsumer extends Consumer {
       return;
     }
 
-    const processQueue = new ProcessQueue(this, virtualMq, filterExpression);
+    const processQueue = new ProcessQueue(this, virtualMq, filterExpression, this.#processQueueContext());
     this.#processQueueTable.set(mqKey, { mq: virtualMq, pq: processQueue });
 
     this.logger.info('Created virtual process queue for Lite consumer, mq=%s, clientId=%s',

@@ -26,12 +26,12 @@ export class PublishingLoadBalancer {
 
   constructor(topicRouteData: TopicRouteData, index?: number) {
     this.#messageQueues = topicRouteData.messageQueues.filter(mq => {
-      return mq.queueId === MASTER_BROKER_ID && (mq.permission === Permission.WRITE || mq.permission === Permission.READ_WRITE);
+      return mq.broker.id === MASTER_BROKER_ID && (mq.permission === Permission.WRITE || mq.permission === Permission.READ_WRITE);
     });
-    this.#index = index === undefined ? randomInt(this.#messageQueues.length) : index;
     if (this.#messageQueues.length === 0) {
       throw new Error(`No writable message queue found, topicRouteData=${JSON.stringify(topicRouteData)}`);
     }
+    this.#index = index === undefined ? randomInt(this.#messageQueues.length) : index;
   }
 
   update(topicRouteData: TopicRouteData) {
@@ -78,8 +78,14 @@ export class PublishingLoadBalancer {
   }
 
   takeMessageQueueByMessageGroup(messageGroup: string) {
-    const hashCode = calculateStringSipHash24(messageGroup);
-    const index = parseInt(`${hashCode % BigInt(this.#messageQueues.length)}`);
+    // SipHash-2-4 returns an unsigned 64-bit value in JS (readBigUInt64BE), while
+    // Java's String.hashCode-style paths use signed semantics. Interpret the hash as
+    // a signed 64-bit integer and apply floorMod so the result is always non-negative,
+    // exactly matching Java LongMath.mod(hashCode, size) — otherwise FIFO messages
+    // with "negative" hashes route to different queues than the Java client.
+    const hashCode = BigInt.asIntN(64, calculateStringSipHash24(messageGroup));
+    const size = this.#messageQueues.length;
+    const index = Number(((hashCode % BigInt(size)) + BigInt(size)) % BigInt(size));
     return this.#messageQueues[index];
   }
 

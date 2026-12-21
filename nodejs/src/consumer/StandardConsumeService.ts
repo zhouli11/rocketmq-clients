@@ -16,17 +16,21 @@
  */
 
 import { MessageView } from '../message';
+import { MessageInterceptor } from '../hook';
 import { ConsumeService } from './ConsumeService';
+import { ConsumeResult } from './ConsumeResult';
 import { MessageListener } from './MessageListener';
 import type { ProcessQueue } from './ProcessQueue';
-import { getDefaultLogger } from '../client';
+import { ILogger, getDefaultLogger } from '../client/Logger';
 
 export class StandardConsumeService extends ConsumeService {
-  private readonly logger = getDefaultLogger();
+  private readonly logger: ILogger;
 
-  // eslint-disable-next-line @typescript-eslint/no-useless-constructor
-  constructor(clientId: string, messageListener: MessageListener) {
-    super(clientId, messageListener);
+  constructor(clientId: string, messageListener: MessageListener,
+    messageInterceptor?: MessageInterceptor, consumerGroup?: string, logger?: ILogger,
+    consumptionThreadCount?: number) {
+    super(clientId, messageListener, messageInterceptor, consumerGroup, consumptionThreadCount);
+    this.logger = logger ?? getDefaultLogger();
   }
 
   consume(pq: ProcessQueue, messageViews: MessageView[]): void {
@@ -48,9 +52,17 @@ export class StandardConsumeService extends ConsumeService {
           pq.eraseMessage(messageView, result);
         })
         .catch(err => {
-          this.logger.error('Message consumption failed, messageId=%s, error=%s',
+          // consumeMessage never rejects, so this is a settlement that threw synchronously.
+          // Nack the message so it still leaves the cache; otherwise it would stay cached until
+          // shutdown times out waiting for it.
+          this.logger.error('Failed to settle the consumed message, nack it instead, messageId=%s, error=%s',
             messageView.messageId, err);
-          // Should never reach here.
+          try {
+            pq.eraseMessage(messageView, ConsumeResult.FAILURE);
+          } catch (e) {
+            this.logger.error('Failed to nack the message after the settlement failure, messageId=%s, error=%s',
+              messageView.messageId, e);
+          }
         });
     }
   }

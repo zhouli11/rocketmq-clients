@@ -21,9 +21,10 @@ import {
   Subscription,
   RetryPolicy as RetryPolicyPB,
 } from '../../proto/apache/rocketmq/v2/definition_pb';
+import { Duration } from 'google-protobuf/google/protobuf/duration_pb';
 import { Endpoints } from '../route';
 import { Settings, UserAgent } from '../client';
-import { ExponentialBackoffRetryPolicy, RetryPolicy } from '../retry';
+import { CustomizedBackoffRetryPolicy, ExponentialBackoffRetryPolicy, RetryPolicy } from '../retry';
 import { createDuration, createResource } from '../util';
 import { FilterExpression } from './FilterExpression';
 
@@ -33,6 +34,7 @@ export class PushSubscriptionSettings extends Settings {
   #fifo = false;
   #receiveBatchSize = 32;
   #longPollingTimeout = 30000; // ms
+  #consumptionThreadCount = 20; // mirrors Java consumptionThreadCount default
 
   constructor(
     namespace: string,
@@ -43,12 +45,19 @@ export class PushSubscriptionSettings extends Settings {
     requestTimeout: number,
     subscriptionExpressions: Map<string, FilterExpression>,
     longPollingTimeout?: number,
+    consumptionThreadCount?: number,
   ) {
     super(namespace, clientId, clientType, accessPoint, requestTimeout);
     this.#group = consumerGroup;
     this.#subscriptionExpressions = subscriptionExpressions;
     if (longPollingTimeout !== undefined) {
       this.#longPollingTimeout = longPollingTimeout;
+    }
+    if (consumptionThreadCount !== undefined) {
+      if (!Number.isInteger(consumptionThreadCount) || consumptionThreadCount <= 0) {
+        throw new Error(`consumptionThreadCount should be a positive integer, got ${consumptionThreadCount}`);
+      }
+      this.#consumptionThreadCount = consumptionThreadCount;
     }
   }
 
@@ -58,6 +67,22 @@ export class PushSubscriptionSettings extends Settings {
 
   getReceiveBatchSize(): number {
     return this.#receiveBatchSize;
+  }
+
+  /**
+   * Maximum number of business callbacks running concurrently on the consumer, mirroring the Java
+   * client's {@code consumptionThreadCount}. In Node.js this bounds concurrent async callbacks
+   * rather than OS threads. Callbacks beyond it queue until one returns.
+   */
+  getConsumptionThreadCount(): number {
+    return this.#consumptionThreadCount;
+  }
+
+  /**
+   * @deprecated Use {@link PushSubscriptionSettings#getConsumptionThreadCount} instead.
+   */
+  getConsumeConcurrentlyMax(): number {
+    return this.#consumptionThreadCount;
   }
 
   getLongPollingTimeout(): number {
@@ -70,11 +95,11 @@ export class PushSubscriptionSettings extends Settings {
 
   toProtobuf(): SettingsPB {
     const subscription = new Subscription()
-      .setGroup(createResource(this.#group));
+      .setGroup(createResource(this.#group, this.namespace));
 
     for (const [ topic, filterExpression ] of this.#subscriptionExpressions.entries()) {
       subscription.addSubscriptions()
-        .setTopic(createResource(topic))
+        .setTopic(createResource(topic, this.namespace))
         .setExpression(filterExpression.toProtobuf());
     }
 
@@ -99,23 +124,34 @@ export class PushSubscriptionSettings extends Settings {
         this.#longPollingTimeout = longPollingTimeout.getSeconds() * 1000 +
           Math.floor(longPollingTimeout.getNanos() / 1000000);
       }
+      // The execution gate is sized once from the constructor option, mirroring the Java client where
+      // consumptionThreadCount comes from the builder only; server settings never resize it.
     }
     const backoffPolicy = settings.getBackoffPolicy();
     if (backoffPolicy) {
+      // Convert protobuf Duration (seconds + nanos) to milliseconds without
+      // losing sub-second precision.
+      const toMillis = (duration?: Duration) =>
+        (duration ? duration.getSeconds() * 1000 + duration.getNanos() / 1e6 : 0);
       switch (backoffPolicy.getStrategyCase()) {
         case RetryPolicyPB.StrategyCase.EXPONENTIAL_BACKOFF: {
-          const exponential = backoffPolicy.getExponentialBackoff()!.toObject();
+          const exponential = backoffPolicy.getExponentialBackoff()!;
           this.retryPolicy = new ExponentialBackoffRetryPolicy(
             backoffPolicy.getMaxAttempts(),
-            exponential.initial?.seconds,
-            exponential.max?.seconds,
-            exponential.multiplier,
+            toMillis(exponential.getInitial()),
+            toMillis(exponential.getMax()),
+            exponential.getMultiplier(),
           );
           break;
         }
-        case RetryPolicyPB.StrategyCase.CUSTOMIZED_BACKOFF:
-          // CustomizedBackoffRetryPolicy not yet implemented in Node.js
+        case RetryPolicyPB.StrategyCase.CUSTOMIZED_BACKOFF: {
+          const customizedBackoff = backoffPolicy.getCustomizedBackoff()!;
+          const durations = customizedBackoff.getNextList().map((duration: Duration) => toMillis(duration));
+          if (durations.length > 0) {
+            this.retryPolicy = new CustomizedBackoffRetryPolicy(durations, backoffPolicy.getMaxAttempts());
+          }
           break;
+        }
         default:
           break;
       }
